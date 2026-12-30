@@ -8,6 +8,16 @@ Follow the lyrics of an album as it plays, on the Aigo Eros Q / K.
 - `cli/rblyrics` - gets lyrics for the albums in your library
 - `dist/` - ready-made packages for the player
 
+## Quick start
+
+1. Unzip the package for your Rockbox version onto the SD card.
+2. On the computer: `git clone` this repository, connect the player, and run
+   `cli/rblyrics`. It asks a few questions, then gets lyrics and credits.
+3. Eject the player, start an album, and open Plugins > Applications >
+   active_listening. Press Play to put it on the wheel.
+4. From then on: one click of the wheel in Now Playing for the lyrics, hold Play
+   for the credits.
+
 ## 1. Install on the player
 
 Pick the package that matches **System > Rockbox Info > Version** on the player,
@@ -18,6 +28,9 @@ and unzip it onto the root of the SD card (it merges into `.rockbox`).
 | 4.0 | `active-listening-4.0.zip` |
 | development builds `7bb5714` and `8523fca210` | `active-listening-dev-7bb5714.zip` |
 | anything else | build one, see below |
+
+Copy the `.rockbox` folder to your computer first if you are also changing the
+Rockbox version, so that you can go back.
 
 A plugin only loads in the version it was built from; otherwise Rockbox says it
 is incompatible. These packages are for the *native* port, not the older hosted
@@ -47,7 +60,7 @@ lights up each word as it is sung. (Backing vocals, in brackets, are dimmer.)
 Live takes and demos without lyrics of their own get the studio song's words,
 untimed.
 
-`copy` brings lyrics prepared on the computer to albums that are already on the
+`copy` brings lyrics and credits prepared on the computer to albums that are already on the
 player. Both need the same folder layout; better lyrics are never replaced.
 
 This writes `Song.lrc` (timed) or `Song.txt` (untimed) next to each song. Run it
@@ -57,7 +70,7 @@ artist, album and length of each song. Needs Python 3.9+ and `ffprobe` (ffmpeg).
 
 Useful options: `--exclude Audiobooks` (skip folders with that name),
 `--dry-run`, `--offline` (tags only), `--upgrade` (retry songs that only have
-untimed lyrics), `--force`.
+untimed lyrics, or were saved without word timing), `--force`.
 
 An album stored as one long file with a cue sheet gets one lyrics file, with
 each song's timed lyrics moved to its place in the album.
@@ -76,6 +89,10 @@ writes an `album.credits` file into each album folder. When only the members of
 the band are known, that is what it says. MusicBrainz allows one request a
 second and is often busy: a big library can take hours, but it can be stopped
 and carried on at any time.
+
+### When you add music
+
+Run `cli/rblyrics` again. It only looks up songs and albums that have nothing yet.
 
 ## 3. Listen
 
@@ -101,6 +118,19 @@ album stored as one file is shown song by song once it has credits.
 correction in its `.lrc` file. *Keep Screen On* is on by default; turn it off to
 save battery. Chinese, Japanese and Korean lyrics need the Rockbox font package.
 
+## If something does not work
+
+- **The wheel opens the playlist**: open the plugin once from Plugins >
+  Applications and say yes, or use *Open With the Wheel* in its menu. Rockbox
+  saves settings after up to 30 seconds, or when it is switched off normally.
+- **"Start an album first"**: the plugin follows what is playing, so start
+  something before opening it.
+- **"No lyrics for this song"**: LRCLIB has none, or the song's title and artist
+  tags do not match. `cli/rblyrics status` shows what each album has.
+- **Artist or album still wrong after fixing tags**: Settings > General Settings >
+  Database > Update Now.
+- **Lyrics early or late**: Menu > *Lyrics Timing*.
+
 ## Building for another version
 
     git clone https://github.com/Rockbox/rockbox.git
@@ -112,6 +142,6 @@ Tests for the command line tool: `python3 -m unittest discover tests`
 
 ## Licences
 
-The plugin is GPL v2 or later, like Rockbox (see `LICENSE`). The `*-ActiveListening.fnt` fonts
-are converted from Open Sans (Apache License 2.0, see
+The plugin is GPL v2 or later, like Rockbox (see `LICENSE`). The `*-ActiveListening.fnt`
+fonts are converted from Open Sans (Apache License 2.0, see
 `fonts/ActiveListening-LICENSE.txt`).
