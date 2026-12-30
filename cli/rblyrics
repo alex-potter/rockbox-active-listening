@@ -4,6 +4,7 @@
 Writes a lyrics file next to every song (Song.flac -> Song.lrc), which is where
 the Active Listening plugin and Rockbox's own lrcplayer look for them.
 
+  rblyrics                                   guided: finds the player and asks
   rblyrics fetch  /media/sdcard/Music        get what is missing
   rblyrics status /media/sdcard/Music        show coverage per album
 
@@ -403,6 +404,13 @@ LABELS = {"timed": "timed", "plain": "untimed", "instrumental": "instrumental",
           "failed": "failed"}
 
 
+def duration(seconds):
+    minutes = round(seconds / 60)
+    if minutes < 1:
+        return "under 1 min"
+    return f"{minutes // 60} h {minutes % 60} min" if minutes >= 60 else f"{minutes} min"
+
+
 def fetch(args):
     songs = find_songs(args.paths, args.exclude)
     if not songs:
@@ -418,6 +426,12 @@ def fetch(args):
           f"{len(todo)} to look up")
 
     counts, lock, stop = Counter(), threading.Lock(), threading.Event()
+    began = time.monotonic()
+
+    def progress():
+        done = sum(counts.values())
+        left = (time.monotonic() - began) / done * (len(todo) - done)
+        return f"[{done}/{len(todo)}, {duration(left)} left]"
 
     def work(path):
         if stop.is_set():
@@ -445,8 +459,8 @@ def fetch(args):
             kind, note = "failed", f": {error}"
         with lock:
             counts[kind] += 1
-            print(f"  {LABELS[kind]:<19} {path.parent.name}/{path.name}{note}",
-                  flush=True)
+            print(f"  {progress():<26} {LABELS[kind]:<19} "
+                  f"{path.parent.name}/{path.name}{note}", flush=True)
 
     with ThreadPoolExecutor(args.jobs) as pool:
         try:
@@ -479,11 +493,104 @@ def status(args):
     return 0
 
 
+# --- guided mode -----------------------------------------------------------
+
+NOT_MUSIC = re.compile(r"audio\s*books?|podcasts?|soundscapes?|voice|recordings?", re.I)
+
+
+def find_players():
+    """Music folders of connected Rockbox players and cards."""
+    found = []
+    for base in ("/run/media/*/*", "/media/*/*", "/media/*", "/mnt/*", "/Volumes/*"):
+        for root in sorted(Path("/").glob(base[1:])):
+            try:
+                if (root / ".rockbox").is_dir():
+                    music = root / "Music"
+                    found.append(music if music.is_dir() else root)
+            except OSError:
+                pass
+    return list(dict.fromkeys(found))
+
+
+def ask_yes(question, default=True):
+    answer = input(f"{question} [{'Y/n' if default else 'y/N'}] ").strip().lower()
+    return default if not answer else answer.startswith("y")
+
+
+def choose_folder():
+    places = find_players()
+    home = Path.home() / "Music"
+    if home.is_dir() and any(home.iterdir()):
+        places.append(home)
+    if places:
+        print("Where is your music?")
+        for number, place in enumerate(places, 1):
+            print(f"  {number}. {place}")
+        print("  or type the path of another folder")
+    else:
+        print("No connected Rockbox player found. If yours is plugged in, open it in\n"
+              "your file manager first, or type the path of your music folder.")
+    while True:
+        answer = input("> ").strip().strip("'\"")
+        if not answer and places:
+            return places[0]
+        if answer.isdigit() and 1 <= int(answer) <= len(places):
+            return places[int(answer) - 1]
+        path = Path(answer).expanduser()
+        if answer and path.is_dir():
+            return path
+        print("That is not a folder. Try again, or press Ctrl+C to leave.")
+
+
+def wizard():
+    print("rblyrics: get lyrics for your music library\n")
+    folder = choose_folder()
+    if not os.access(folder, os.W_OK):
+        print(f"\n{folder} is read-only, so lyrics cannot be saved there.\n"
+              "Unplug the player, connect it again and start over.")
+        return 1
+
+    exclude = []
+    for child in sorted(folder.iterdir()):
+        if child.is_dir() and NOT_MUSIC.search(child.name):
+            if ask_yes(f"\nSkip the folder \"{child.name}\"?"):
+                exclude.append(child.name)
+
+    print("\nLooking through your music...")
+    songs = find_songs([folder], exclude)
+    if not songs:
+        print("No music files found there.")
+        return 1
+    have = Counter(existing(path) for path in songs)
+    print(f"{len(songs)} songs: {have['timed']} with timed lyrics, {have['plain']} "
+          f"untimed, {have['instrumental']} instrumental, {have[None]} without")
+    upgrade = have["plain"] > 0 and ask_yes(
+        "Also look for timed lyrics for the untimed ones?")
+    todo = have[None] + (have["plain"] if upgrade else 0)
+    if not todo:
+        print("Nothing to do.")
+        return 0
+
+    print(f"\nThis looks up {todo} songs, which takes up to {duration(todo * PACE.gap)}.\n"
+          "The title, artist, album and length of each song are sent to lrclib.net.\n"
+          "A small lyrics file is saved next to each song; the songs themselves are\n"
+          "not changed. You can stop with Ctrl+C and carry on another time.")
+    if not ask_yes("Start?"):
+        return 0
+    print()
+    result = fetch(argparse.Namespace(paths=[folder], exclude=exclude, force=False,
+                                      upgrade=upgrade, offline=False, dry_run=False,
+                                      jobs=4))
+    if result == 0:
+        print("\nDone. Eject the player before you unplug it.")
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(
         prog="rblyrics", description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter)
-    commands = parser.add_subparsers(dest="command", required=True)
+    commands = parser.add_subparsers(dest="command")
 
     p = commands.add_parser("fetch", help="get lyrics for songs that have none")
     p.add_argument("paths", nargs="+", type=Path, help="songs, albums or a library")
@@ -508,6 +615,13 @@ def main():
     p.set_defaults(run=status)
 
     args = parser.parse_args()
+    if args.command is None:
+        if not shutil.which("ffprobe"):
+            parser.error("ffprobe is needed to read song tags (install ffmpeg)")
+        try:
+            sys.exit(wizard())
+        except (KeyboardInterrupt, EOFError):
+            sys.exit("\nStopped.")
     for path in args.paths:
         if not path.exists():
             parser.error(f"{path} does not exist")

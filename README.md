@@ -29,6 +29,13 @@ offers to put itself on the Now Playing hotkey, which on the Eros Q is the
 
 ## 2. Get lyrics
 
+Connect the player, open it in your file manager, and run:
+
+    cli/rblyrics
+
+It finds the player, asks what to skip, and shows how long it will take before
+it starts. The same without questions:
+
     cli/rblyrics fetch  /path/to/Music      # library folder or the SD card
     cli/rblyrics status /path/to/Music      # coverage per album
 

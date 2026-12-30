@@ -142,11 +142,12 @@ class CommandLine(unittest.TestCase):
                        check=True, stdin=subprocess.DEVNULL)
         return path
 
-    def run_cli(self, *args):
+    def run_cli(self, *args, answers=None):
         port = self.server.server_address[1]
+        where = [] if answers is not None else [str(self.album)]
         return subprocess.run(
-            [sys.executable, str(SCRIPT), *args, str(self.album)],
-            capture_output=True, text=True,
+            [sys.executable, str(SCRIPT), *args, *where],
+            capture_output=True, text=True, input=answers or "",
             env={**os.environ, "RBLYRICS_API": f"http://127.0.0.1:{port}",
                  "RBLYRICS_GAP": "0", "XDG_CACHE_HOME": self.cache})
 
@@ -176,6 +177,22 @@ class CommandLine(unittest.TestCase):
         self.assertEqual({h[1] for h in FakeLrclib.hits}, {"Unknown"})
         status = self.run_cli("status").stdout.splitlines()[-1].split()
         self.assertEqual(status, ["2", "1", "1", "2", "total"])
+
+    def test_wizard(self):
+        self.make("Timed")
+        books = self.album / "Audiobooks"
+        books.mkdir()
+        (books / "Book.flac").write_bytes((self.album / "Timed.flac").read_bytes())
+        folder = self.album
+        result = self.run_cli(answers=f"/no/such/folder\n{folder}\ny\nn\n")
+        self.assertIn("That is not a folder", result.stdout)
+        self.assertIn("1 songs: 0 with timed", result.stdout)
+        self.assertEqual((self.files(), FakeLrclib.hits), (set(), []))
+        result = self.run_cli(answers=f"{folder}\n\n\n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.files(), {"Timed.lrc"})
+        self.assertFalse((books / "Book.lrc").exists())
+        self.assertNotEqual(self.run_cli(answers="").returncode, 0)
 
     def test_failure_is_reported(self):
         self.make("Broken")
