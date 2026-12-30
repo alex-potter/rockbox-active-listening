@@ -14,9 +14,9 @@ Follow the lyrics of an album as it plays, on the Aigo Eros Q / K.
 2. On the computer: `git clone` this repository, connect the player, and run
    `cli/rblyrics`. It asks a few questions, then gets lyrics and credits.
 3. Eject the player, start an album, and open Plugins > Applications >
-   active_listening. Press Play to put it on the wheel.
-4. From then on: one click of the wheel in Now Playing for the lyrics, hold Play
-   for the credits, Menu for the queue.
+   active_listening. Press Play to add it to the hold-Menu list.
+4. From then on: hold Menu in Now Playing and choose Active Listening. In there,
+   hold Play for the credits and press Menu for the queue.
 
 ## 1. Install on the player
 
@@ -37,8 +37,14 @@ is incompatible. These packages are for the *native* port, not the older hosted
 one that runs on top of the stock firmware.
 
 Start an album, then open Plugins > Applications > active_listening once. It
-offers to put itself on the Now Playing hotkey, which on the Eros Q is the
-**wheel**: press Play for yes. (Later: *Open With the Wheel* in its menu.)
+offers to add itself to the list that **holding Menu** opens in Now Playing:
+press Play for yes. (Later: *Add to Now Playing* in its menu.) That list has room
+for four entries of your choice, so if it is full the last one, normally View
+Album Art, makes way. In Rockbox 4.0 the entry is called "Open Plugin".
+
+If you would rather open the lyrics with one click of the wheel, which normally
+opens the playlist: Settings > General Settings > What's Playing Screen has the
+hotkey setting.
 
 ## 2. Get lyrics
 
@@ -96,7 +102,7 @@ Run `cli/rblyrics` again. It only looks up songs and albums that have nothing ye
 
 ## 3. Listen
 
-Start an album, then turn the wheel one click in Now Playing.
+Start an album, hold Menu in Now Playing, and choose Active Listening.
 
 | Button | Does |
 |---|---|
@@ -121,8 +127,8 @@ save battery. Chinese, Japanese and Korean lyrics need the Rockbox font package.
 
 ## If something does not work
 
-- **The wheel opens the playlist**: open the plugin once from Plugins >
-  Applications and say yes, or use *Open With the Wheel* in its menu. Rockbox
+- **It is not in the hold-Menu list**: open the plugin once from Plugins >
+  Applications and say yes, or use *Add to Now Playing* in its menu. Rockbox
   saves settings after up to 30 seconds, or when it is switched off normally.
 - **"Start an album first"**: the plugin follows what is playing, so start
   something before opening it.

@@ -53,7 +53,7 @@ enum {
     AL_WHEEL_BACK,
 };
 
-/* The WPS uses the wheel as its hotkey; in here it browses the lyrics. */
+/* In the WPS the wheel opens the playlist; in here it browses the lyrics. */
 static const struct button_mapping al_buttons[] = {
 #if defined(BUTTON_SCROLL_FWD) && defined(BUTTON_SCROLL_BACK)
     { AL_WHEEL_FWD,  BUTTON_SCROLL_FWD,                BUTTON_NONE },
@@ -75,7 +75,7 @@ static const struct button_mapping *al_context(int context)
 static int  cfg_size = 0;                   /* 0: the theme's own font */
 static bool cfg_tint = false;               /* false: the theme's colours */
 static bool cfg_light = true;
-static bool cfg_asked = false;              /* offered to set the hotkey */
+static bool cfg_asked = false;              /* offered to add a menu entry */
 
 static const int lyric_px[] = { 0, 18, 23, 29 };
 
@@ -83,7 +83,7 @@ static struct configdata config[] = {
     { TYPE_INT,  0, 3, { .int_p = &cfg_size },   "lyrics font",    NULL },
     { TYPE_BOOL, 0, 1, { .bool_p = &cfg_tint },  "album background", NULL },
     { TYPE_BOOL, 0, 1, { .bool_p = &cfg_light }, "keep screen on", NULL },
-    { TYPE_BOOL, 0, 1, { .bool_p = &cfg_asked }, "hotkey offered", NULL },
+    { TYPE_BOOL, 0, 1, { .bool_p = &cfg_asked }, "menu entry offered", NULL },
 };
 
 /* ---- lyrics --------------------------------------------------------- */
@@ -1678,38 +1678,36 @@ static void load_fonts(void)
 }
 
 /* ======================================================================
- * Now Playing hotkey
+ * Our entry in the menu that holding Menu opens in Now Playing
  * ====================================================================== */
 
-static bool hotkey_is_plugin(void)
-{
 #ifdef HK_CTX_GET
-    return HK_CTX_GET(0, rb->global_settings->context_wps) == HOTKEY_PLUGIN;
-#else
-    return rb->global_settings->hotkey_wps == HOTKEY_PLUGIN;
+#define MENU_ENTRY  LANG_ONPLAY_MENU_TITLE
+#else   /* 4.0 always has the entry, and calls it "Open Plugin" */
+#define MENU_ENTRY  LANG_OPEN_PLUGIN_SET_WPS_CONTEXT_PLUGIN
 #endif
-}
 
-/* Make the Now Playing hotkey open this plugin: what choosing it under
- * Settings > General Settings > What's Playing Screen would do. */
-static bool set_hotkey(void)
+/* Write our entry to Rockbox's list of plugins to open from its menus, which
+ * is what choosing it in the settings would do. Sets *on_wheel if an earlier
+ * version of this plugin is on the Now Playing hotkey, and removes that. */
+static bool write_entry(bool *on_wheel)
 {
     static struct open_plugin_entry_t entry;
     const uint32_t csum = OPEN_PLUGIN_CHECKSUM + LANG_LAST_INDEX_IN_ARRAY;
-    const char *tmp = OPEN_PLUGIN_DAT ".tmp";
+    const char *tmp = OPEN_PLUGIN_DAT ".tmp", *name;
     uint32_t hash;
     int in, out;
     bool ok;
 
-    open_plugin_get_hash("WPS Hotkey", &hash);
+    open_plugin_get_hash("Context Menu", &hash);
     out = rb->open(tmp, O_WRONLY|O_CREAT|O_TRUNC, 0666);
     if (out < 0)
         return false;
     rb->memset(&entry, 0, sizeof(entry));
     entry.hash = hash;
-    entry.lang_id = LANG_HOTKEY_WPS;
+    entry.lang_id = MENU_ENTRY;
     entry.checksum = csum;
-    rb->strcpy(entry.name, PLUGIN_NAME);
+    rb->strcpy(entry.name, "Active Listening");
     rb->strcpy(entry.path, PLUGIN_PATH);
     ok = rb->write(out, &entry, sizeof(entry)) == sizeof(entry);
 
@@ -1719,10 +1717,18 @@ static bool set_hotkey(void)
     {
         while (ok && rb->read(in, &entry, sizeof(entry)) == sizeof(entry))
         {
-            if (entry.lang_id == LANG_HOTKEY_WPS || entry.hash == hash ||
+            if (entry.lang_id == MENU_ENTRY || entry.hash == hash ||
                 (entry.checksum != csum &&
                  entry.checksum != csum - LANG_LAST_INDEX_IN_ARRAY))
                 continue;
+            entry.path[sizeof(entry.path) - 1] = '\0';
+            name = rb->strrchr(entry.path, '/');
+            if (entry.lang_id == LANG_HOTKEY_WPS && name &&
+                !rb->strcmp(name + 1, PLUGIN_NAME))
+            {
+                *on_wheel = true;
+                continue;
+            }
             ok = rb->write(out, &entry, sizeof(entry)) == sizeof(entry);
         }
         rb->close(in);
@@ -1735,24 +1741,45 @@ static bool set_hotkey(void)
         return false;
     }
     rb->remove(OPEN_PLUGIN_DAT);
-    if (rb->rename(tmp, OPEN_PLUGIN_DAT) < 0)
+    return rb->rename(tmp, OPEN_PLUGIN_DAT) >= 0;
+}
+
+static bool add_to_menu(void)
+{
+    bool on_wheel = false;
+
+    if (!write_entry(&on_wheel))
         return false;
 #ifdef HK_CTX_GET
-    rb->global_settings->context_wps =
-        (rb->global_settings->context_wps & ~HK_CTX_SET(0, HK_CTX_MASK)) |
-        HK_CTX_SET(0, HOTKEY_PLUGIN);
+    {
+        /* item 0 is the hotkey, 1 to 4 are the customisable menu entries */
+        int old = rb->global_settings->context_wps, new = 0, to = 2, i;
+        new = HK_CTX_SET(0, on_wheel ? HOTKEY_VIEW_PLAYLIST : HK_CTX_GET(0, old));
+        new |= HK_CTX_SET(1, HOTKEY_PLUGIN);
+        for (i = 1; i < HK_CTX_ITEMS && to < HK_CTX_ITEMS; i++)
+        {
+            int item = HK_CTX_GET(i, old);
+            if (item != HOTKEY_OFF && item != HOTKEY_PLUGIN)
+            {
+                new |= HK_CTX_SET(to, item);
+                to++;
+            }
+        }
+        rb->global_settings->context_wps = new;
+    }
 #else
-    rb->global_settings->hotkey_wps = HOTKEY_PLUGIN;
+    if (on_wheel)
+        rb->global_settings->hotkey_wps = HOTKEY_VIEW_PLAYLIST;
 #endif
     rb->settings_save();
     return true;
 }
 
-static void offer_hotkey(void)
+static void offer_menu_entry(void)
 {
-    if (rb->yesno_pop("Use the wheel for lyrics?"))
-        rb->splashf(HZ*2, set_hotkey() ? "Turn it in Now Playing"
-                                       : "Could not set the hotkey");
+    if (rb->yesno_pop("Add to the hold-Menu list?"))
+        rb->splashf(HZ*2, add_to_menu() ? "Hold Menu in Now Playing" :
+                                          "Could not add it");
     cfg_asked = true;
     configfile_save(CFG_FILE, config, ARRAYLEN(config), 1);
 }
@@ -1780,7 +1807,7 @@ static int menu(void)
     MENUITEM_STRINGLIST(main_menu, "Active Listening", NULL,
                         "Back to the Music", "Credits", "Text Size", "Lyrics Timing",
                         "Background", "Keep Screen On",
-                        "Open With the Wheel", "Quit");
+                        "Add to Now Playing", "Quit");
 
     while (!done && !usb)
     {
@@ -1823,7 +1850,7 @@ static int menu(void)
                 apply_backlight();
                 break;
             case 6:
-                offer_hotkey();
+                offer_menu_entry();
                 break;
             case 7:
                 ret = AL_QUIT;
@@ -2185,8 +2212,8 @@ enum plugin_status plugin_start(const void *parameter)
 
     /* not FONT_UI: in 4.0 that is not the theme's font inside a plugin */
     font_theme = rb->screens[SCREEN_MAIN]->getuifont();
-    if (!cfg_asked && !hotkey_is_plugin())
-        offer_hotkey();
+    if (!cfg_asked)
+        offer_menu_entry();
     load_fonts();
 
     rb->viewportmanager_theme_enable(SCREEN_MAIN, false, NULL);
