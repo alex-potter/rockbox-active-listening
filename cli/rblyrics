@@ -7,6 +7,7 @@ the Active Listening plugin and Rockbox's own lrcplayer look for them.
   rblyrics                                   guided: finds the player and asks
   rblyrics fetch  /media/sdcard/Music        get what is missing
   rblyrics status /media/sdcard/Music        show coverage per album
+  rblyrics credits /media/sdcard/Music       who plays, sings and wrote what
   rblyrics copy   ~/Music /media/sdcard/Music
                                              lyrics prepared on the computer
 
@@ -15,6 +16,7 @@ Sources, in order: lyrics embedded in the song's tags (if timed), LRCLIB
 Needs Python 3.9+ and ffprobe (part of ffmpeg). No Python packages.
 """
 import argparse
+import functools
 import hashlib
 import json
 import os
@@ -36,11 +38,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 API = os.environ.get("RBLYRICS_API", "https://lrclib.net/api")
-USER_AGENT = "rblyrics/1.0"
+USER_AGENT = "rblyrics/1.0 (https://github.com/alex-potter/rockbox-active-listening)"
 AUDIO = {".mp3", ".flac", ".ogg", ".oga", ".opus", ".m4a", ".mp4", ".aac",
          ".wma", ".wav", ".wv", ".ape", ".mpc", ".aif", ".aiff", ".alac"}
 TIMED = re.compile(r"^\s*\[\d+:\d+(?:[.:]\d+)?\]", re.M)
+MADE_BY = "[re:rblyrics]\n"       # so that --upgrade knows its own files
 INSTRUMENTAL = "[au: instrumental]\n"
+WORD_TAG = re.compile(r"<\d+:\d+(?:[.:]\d+)?>")
 
 # A timed file is only useful when it was made for the same recording.
 TIMED_TOLERANCE = 3.0
@@ -112,7 +116,7 @@ def read_lyrics(path):
 def read_song(path):
     result = subprocess.run(
         ["ffprobe", "-v", "error", "-of", "json", "-show_entries",
-         "format=duration:format_tags:stream_tags", "-i", str(path)],
+         "format=duration:format_tags:stream=codec_type:stream_tags", "-i", str(path)],
         capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL)
     if result.returncode != 0:
         raise ValueError((result.stderr.strip().splitlines() or ["unreadable"])[-1])
@@ -121,8 +125,10 @@ def read_song(path):
 
 def song_from_probe(path, info):
     tags = {}
-    # Ogg and Opus keep their tags on the stream, everything else on the file
-    for source in [*info.get("streams", []), info.get("format", {})]:
+    # Ogg and Opus keep their tags on the audio stream, everything else on the
+    # file. An embedded cover is a stream too, titled "cover.jpg" or so.
+    streams = [s for s in info.get("streams", []) if s.get("codec_type") == "audio"]
+    for source in [info.get("format", {}), *streams]:
         for key, value in source.get("tags", {}).items():
             tags.setdefault(key.lower(), value.strip())
     embedded = ""
@@ -192,18 +198,25 @@ def parse_cue(text, whole):
 TIME_TAG = re.compile(r"\[(\d+):(\d+(?:[.:]\d+)?)\]")
 
 
+def seconds_of(tag):
+    minutes, seconds = tag.strip("[]<>").split(":", 1)
+    return int(minutes) * 60 + float(seconds.replace(":", "."))
+
+
 def shift(text, start, end):
     """Timed lines of one song moved to its place in the whole-album file."""
     offset = re.search(r"^\[offset:\s*([+-]?\d+)", text, re.M | re.I)
     early = int(offset[1]) / 1000 if offset else 0
     moved = []
     for line in text.splitlines():
-        words = TIME_TAG.sub("", re.sub(r"<\d+:\d+[.:\d]*>", "", line)).strip()
+        text_only = TIME_TAG.sub("", line).strip()
         lead = re.match(r"\s*(?:\[\d+:\d+(?:[.:]\d+)?\]\s*)+", line)
         for minutes, seconds in TIME_TAG.findall(lead[0]) if lead else ():
             at = start + int(minutes) * 60 + float(seconds.replace(":", ".")) - early
             if at < end:
-                moved.append((max(at, start), words))
+                moved.append((max(at, start), WORD_TAG.sub(
+                    lambda tag: f"<{stamp(max(start, start - early + seconds_of(tag[0])))}>",
+                    text_only)))
     return moved
 
 
@@ -221,9 +234,8 @@ def album_lyrics(songs, total):
         only = set(kinds) == {"instrumental"}
         return (Lyrics("instrumental", INSTRUMENTAL) if only else None), kinds
     lines.sort(key=lambda line: line[0])
-    text = "".join(f"[{int(at // 60):02}:{at % 60:05.2f}]{words}\n"
-                   for at, words in ((int(at * 100) / 100, w) for at, w in lines))
-    return Lyrics("timed", text), kinds
+    return Lyrics("timed", MADE_BY + "".join(
+        f"[{stamp(at)}]{line}\n" for at, line in lines)), kinds
 
 
 # --- matching --------------------------------------------------------------
@@ -261,6 +273,106 @@ def same_artist(song, name):
     return False
 
 
+VERSION = re.compile(
+    r"\s*[\(\[][^)\]]*(\b(live|demo|edit|clean|take|session|mix|version|false start)\b"
+    r"|\d{1,2}[/-]\d{1,2}[/-]\d{2,4})[^)\]]*[\)\]]?\s*$", re.I)
+
+
+def studio_title(title):
+    """Title without "(Live at ...)", "[Demo]" and so on. Remixes stay as they are."""
+    while True:
+        match = VERSION.search(title)
+        if not match or re.search(r"\b(re-?mix|instrumental)", match[0], re.I):
+            return clean_title(title)
+        title = title[:match.start()].strip()
+        if not title:
+            return ""
+
+
+def words(text):
+    """Lyrics without timing and without "Title: ..." lines."""
+    lines = [re.sub(r"\[[\d:.]+\]|<[\d:.]+>|^\[[a-z]+:.*\]$", "", line).strip()
+             for line in text.splitlines()]
+    return "\n".join(line for line in lines
+                     if not re.match(r"(artist|album|title)\s*:", line, re.I)).strip()
+
+
+def stamp(seconds):
+    hundredths = int(seconds * 100 + 0.5)
+    return f"{hundredths // 6000:02}:{hundredths // 100 % 60:02}.{hundredths % 100:02}"
+
+
+def word_timed(lyricsfile):
+    """LRC with <mm:ss.xx> before each word, from LRCLIB's YAML "lyricsfile".
+
+    Only the simple layout LRCLIB writes is understood; "" for anything else."""
+    lines, current, word = [], None, None
+    body = re.split(r"^lines:\s*$", lyricsfile or "", maxsplit=1, flags=re.M)
+    for raw in body[1].splitlines() if len(body) == 2 else ():
+        if not raw.strip():
+            continue
+        match = re.match(r"(\s*)(- )?(\w+):\s?(.*)$", raw)
+        if not match:
+            return ""       # a folded or otherwise unusual value
+        indent, dash, key, value = match.groups()
+        if not indent and not dash:
+            break           # the next top level section
+        if current is None and (indent or key != "text"):
+            return ""
+        if key == "text":
+            if value[:1] == "'" and value[-1:] == "'" and len(value) > 1:
+                value = value[1:-1].replace("''", "'")
+            elif value[:1] == '"':
+                try:
+                    value = json.loads(value)
+                except ValueError:
+                    return ""
+            elif value[:1] in ("|", ">"):
+                return ""
+            if indent:
+                word = {"text": value}
+                current["words"].append(word)
+            else:
+                current, word = {"text": value, "words": []}, None
+                lines.append(current)
+        elif key in ("start_ms", "end_ms") and value.isdigit():
+            (word if word is not None else current)[key] = int(value) / 1000
+    out, timed = [], 0
+    for i, line in enumerate(lines):
+        if "start_ms" not in line:
+            return ""
+        start, parts, at = line["start_ms"], "", line["start_ms"]
+        spoken = "".join(w["text"] for w in line["words"])
+        if line["words"] and spoken.split() == line["text"].split():
+            timed += 1
+            for w in line["words"]:
+                at = max(at, w.get("start_ms", at))
+                parts += f"<{stamp(at)}>{w['text']}"
+        out.append(f"[{stamp(start)}]{(parts or line['text']).strip()}")
+        end = line.get("end_ms")
+        following = lines[i + 1].get("start_ms", 0) if i + 1 < len(lines) else 1e9
+        if end and end >= at and following - end >= 4:
+            out.append(f"[{stamp(end)}]")       # an instrumental break
+    return "\n".join(out) if timed * 2 >= len(lines) > 0 else ""
+
+
+def last_line(text):
+    """Time of the last line that has words, in seconds."""
+    return max((at for at, line in shift(text, 0, 1e9) if line), default=0)
+
+
+def pick_words(song, candidates):
+    """Untimed lyrics from any version of a song."""
+    for record in candidates:
+        title = (record.get("trackName") or "").split("\x1f")[0]
+        artist = (record.get("artistName") or "").split("\x1f")[0]
+        text = words(record.get("plainLyrics") or record.get("syncedLyrics") or "")
+        if text and same_artist(song, artist) and \
+                simplify(studio_title(title)) == simplify(studio_title(song.title)):
+            return Lyrics("plain", text + "\n")
+    return None
+
+
 def pick(song, candidates):
     """Best usable lyrics among LRCLIB records, or None."""
     best, best_score = None, None
@@ -275,16 +387,23 @@ def pick(song, candidates):
             continue
         off = abs((record.get("duration") or 0) - song.duration)
         timed = (record.get("syncedLyrics") or "").strip()
-        plain = (record.get("plainLyrics") or "").strip()
-        if timed and TIMED.search(timed) and off <= TIMED_TOLERANCE:
-            lyrics, rank = Lyrics("timed", timed + "\n"), 3
+        plain = words(record.get("plainLyrics") or timed)
+        # lines beyond the end mean it was timed to a longer version
+        fits = last_line(timed) <= song.duration + TIMED_TOLERANCE
+        by_word = False
+        if timed and words(timed) and fits and off <= TIMED_TOLERANCE:
+            detailed = word_timed(record.get("lyricsfile")) if off <= 1.5 else ""
+            by_word = bool(detailed) and \
+                last_line(detailed) <= song.duration + TIMED_TOLERANCE
+            lyrics, rank = Lyrics("timed", MADE_BY + (
+                detailed if by_word else timed) + "\n"), 3
         elif plain and off <= PLAIN_TOLERANCE:
             lyrics, rank = Lyrics("plain", plain + "\n"), 2
         elif record.get("instrumental") and off <= TIMED_TOLERANCE:
             lyrics, rank = Lyrics("instrumental", INSTRUMENTAL), 1
         else:
             continue
-        score = (rank, simplify(album) == simplify(song.album), -off)
+        score = (rank, by_word, simplify(album) == simplify(song.album), -off)
         if best_score is None or score > best_score:
             best, best_score = lyrics, score
     return best
@@ -316,15 +435,18 @@ CACHE_DAYS = 30
 
 
 def api_get(endpoint, params):
+    return get(f"{API}/{endpoint}?{urllib.parse.urlencode(params)}", PACE)
+
+
+def get(url, pace):
     """Parsed answer, or None if the service has no such record."""
-    url = f"{API}/{endpoint}?{urllib.parse.urlencode(params)}"
     saved = CACHE / (hashlib.sha256(url.encode()).hexdigest() + ".json")
     try:
         if time.time() - saved.stat().st_mtime < CACHE_DAYS * 86400:
             return json.loads(saved.read_text("utf-8"))
     except (OSError, ValueError):
         pass
-    answer = ask(url)
+    answer = ask(url, pace)
     try:
         CACHE.mkdir(parents=True, exist_ok=True)
         handle, temporary = tempfile.mkstemp(dir=CACHE)
@@ -336,12 +458,12 @@ def api_get(endpoint, params):
     return answer
 
 
-def ask(url):
+def ask(url, pace):
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     problem = "no answer"
-    for attempt in range(6):
-        PACE.wait()
-        wait = 2 ** attempt
+    for attempt in range(8):
+        pace.wait()
+        wait = min(2 ** attempt, 20)
         try:
             with urllib.request.urlopen(request, timeout=30) as response:
                 return json.load(response)
@@ -356,8 +478,8 @@ def ask(url):
                 wait = max(wait, min(int(retry_after), 120))
         except (OSError, ValueError) as error:
             problem = str(getattr(error, "reason", error)) or type(error).__name__
-        PACE.back_off(wait)
-    raise LookupFailed(f"lrclib.net: {problem}")
+        pace.back_off(wait)
+    raise LookupFailed(f"{urllib.parse.urlparse(url).hostname}: {problem}")
 
 
 SEARCH_LIMIT = 20       # LRCLIB returns no more than this
@@ -374,6 +496,11 @@ def look_up(song):
                                 "album_name": song.album,
                                 "duration": round(song.duration)})
         found = pick(song, results + ([exact] if exact else []))
+    studio = studio_title(song.title)
+    if found is None and studio and studio != clean_title(song.title):
+        # a live take or demo: other timing, but mostly the same words
+        found = pick_words(song, api_get("search", {
+            "track_name": studio, "artist_name": artist}) or [])
     return found
 
 
@@ -391,13 +518,23 @@ def get_lyrics(song, offline):
 
 # --- output ----------------------------------------------------------------
 
+def only_line_timed(path):
+    """Made by us, but before word timing was available for it."""
+    text = read_lyrics(path).text
+    return text.startswith(MADE_BY) and not WORD_TAG.search(text)
+
+
 def save(path, lyrics):
     """Write the sidecar in one step, so an unplugged card leaves no half file."""
-    target = path.with_suffix(".txt" if lyrics.kind == "plain" else ".lrc")
-    handle, temporary = tempfile.mkstemp(dir=path.parent, prefix=".rblyrics-")
+    return save_text(path.with_suffix(".txt" if lyrics.kind == "plain" else ".lrc"),
+                     lyrics.text)
+
+
+def save_text(target, text):
+    handle, temporary = tempfile.mkstemp(dir=target.parent, prefix=".rblyrics-")
     try:
         with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as out:
-            out.write(lyrics.text)
+            out.write(text)
         os.chmod(temporary, 0o644)
         os.replace(temporary, target)
     except BaseException:
@@ -427,7 +564,8 @@ def fetch(args):
     if args.force:
         todo = songs
     elif args.upgrade:
-        todo = [p for p in songs if have[p] in (None, "plain")]
+        todo = [p for p in songs if have[p] in (None, "plain") or
+                (have[p] == "timed" and only_line_timed(p))]
     else:
         todo = [p for p in songs if have[p] is None]
     print(f"{len(songs)} songs, {len(songs) - len(todo)} already done, "
@@ -501,6 +639,245 @@ def status(args):
     return 0
 
 
+# --- credits ---------------------------------------------------------------
+
+MB_API = os.environ.get("RBLYRICS_MB_API", "https://musicbrainz.org/ws/2")
+MB_PACE = Pace(float(os.environ.get("RBLYRICS_GAP", "1.1")))    # their limit is 1/s
+CREDITS_FILE = "album.credits"
+WORK_ROLES = {"composer", "lyricist", "writer"}
+STAFF_ROLES = {"producer": "produced by", "mix": "mixed by",
+               "recording": "recorded by", "engineer": "engineer",
+               "remixer": "remixed by", "arranger": "arranged by"}
+FILLER = {"guest", "additional", "solo", "minor", "original", "co", "executive"}
+
+
+def mb_get(what, **params):
+    return get(f"{MB_API}/{what}?" + urllib.parse.urlencode({**params, "fmt": "json"}),
+               MB_PACE)
+
+
+def album_title(title):
+    """Without "[2000, PCD-23058]", "(Deluxe Edition)" and a leading year."""
+    short = re.sub(r"\s*\[[^\]]*\]|\s*\([^)]*\b(edition|remaster(ed)?|deluxe|version|"
+                   r"reissue|bonus|disc|cd ?\d*|vinyl|explicit|clean)\b[^)]*\)"
+                   r"|\s*\((?-i:[A-Z]{2,}[A-Z0-9]*)[- ]?\d{2,}\w*\)", "",
+                   re.sub(r"^(19|20)\d\d\s*[-.]\s*", "", title), flags=re.I)
+    return short.strip(" '\"") or title
+
+
+def credit_lines(relations):
+    """[(role, names)]: performers first, then writers, then the studio."""
+    people, writers, staff = {}, [], {}
+    for relation in relations:
+        kind = relation.get("type")
+        for part in (relation.get("work") or {}).get("relations", []):
+            if part.get("type") in WORK_ROLES and "artist" in part:
+                writers.append(part["artist"]["name"])
+        if "artist" not in relation:
+            continue
+        name = relation.get("target-credit") or relation["artist"]["name"]
+        detail = [re.sub(r"\s*\(.*?\)", "", a) for a in relation.get("attributes", [])
+                  if a not in FILLER]
+        if kind == "vocal":
+            people.setdefault(name, []).extend(detail or ["vocals"])
+        elif kind in ("instrument", "performer", "programming"):
+            people.setdefault(name, []).extend(
+                detail or (["programming"] if kind == "programming" else []))
+        elif kind in WORK_ROLES:
+            writers.append(name)
+        elif kind in STAFF_ROLES:
+            staff.setdefault(STAFF_ROLES[kind], []).append(name)
+    unique = lambda items: ", ".join(dict.fromkeys(items))
+    lines = [(unique(roles) or "performer", name) for name, roles in people.items()]
+    lines.sort(key=lambda line: "vocal" not in line[0])
+    performers = len(lines)
+    if writers:
+        lines.append(("written by", unique(writers)))
+    lines += [(role, unique(staff[role])) for role in STAFF_ROLES.values()
+              if role in staff]
+    return lines, performers
+
+
+def line_up(artist_id, year):
+    """Members of a band in the year an album came out."""
+    artist = mb_get(f"artist/{artist_id}", inc="artist-rels") or {}
+    members = {}
+    for relation in artist.get("relations", []):
+        if relation.get("type") != "member of band" or \
+                relation.get("direction") != "backward":
+            continue
+        begin, end = ((relation.get(key) or "")[:4] for key in ("begin", "end"))
+        if (begin and begin > year) or (end and end < year) or \
+                (relation.get("ended") and not end):
+            continue
+        roles = [re.sub(r"\s*\(.*?\)", "", a) for a in relation.get("attributes", [])
+                 if a not in FILLER]
+        members.setdefault(relation["artist"]["name"], []).extend(roles)
+    return [(", ".join(dict.fromkeys(roles)) or "member", name)
+            for name, roles in members.items()]
+
+
+def match_tracks(songs, tracks):
+    """{song index: track} by title, taking the closest length."""
+    matched, free = {}, list(tracks)
+    for i, song in enumerate(songs):
+        title = simplify(clean_title(song.title))
+        same = [t for t in free if simplify(clean_title(t["title"])) == title]
+        if title and same:
+            best = min(same, key=lambda t: abs(
+                (t.get("length") or 0) / 1000 - song.duration))
+            matched[i] = best
+            free.remove(best)
+    return matched
+
+
+def matching_groups(artist, album):
+    """Ids of an artist's releases with this title. Several bands may share a name."""
+    for artist_id in artist_ids(artist):
+        ids = [group["id"] for group in album_groups(artist_id)
+               if simplify(album_title(group["title"])) == simplify(album)]
+        if ids:
+            return ids
+    return []
+
+
+@functools.lru_cache(maxsize=None)
+def artist_ids(artist):
+    query = 'artist:"' + re.sub(r'(["\\])', r"\\\1", artist) + '"'
+    found = (mb_get("artist", query=query, limit=10) or {}).get("artists", [])
+    return [a["id"] for a in found if simplify(a["name"]) == simplify(artist)][:4]
+
+
+@functools.lru_cache(maxsize=None)
+def album_groups(artist_id):
+    """Everything an artist released. (Browsing: their search is often busy.)"""
+    groups = []
+    while len(groups) < 1500:
+        page = mb_get("release-group", artist=artist_id, limit=100,
+                      offset=len(groups)) or {}
+        groups += page.get("release-groups", [])
+        if not page.get("release-groups") or \
+                len(groups) >= page.get("release-group-count", 0):
+            break
+    return groups
+
+
+def find_release(songs):
+    """(release, {song index: track}) from MusicBrainz, or None."""
+    album = album_title(Counter(s.album for s in songs).most_common(1)[0][0])
+    artist = Counter(s.album_artist or s.artist for s in songs).most_common(1)[0][0]
+    if not album or not artist:
+        return None
+    candidates = [release for group in matching_groups(artist, album)[:2] for release in (mb_get(
+        "release", **{"release-group": group, "inc": "media", "limit": 100})
+        or {}).get("releases", [])]
+    candidates.sort(key=lambda release: (
+        release.get("status") != "Official",
+        abs(sum(m.get("track-count", 0) for m in release.get("media", []))
+            - len(songs))))
+    best, best_score = None, (0, 0)
+    for candidate in candidates[:3]:
+        release = mb_get(f"release/{candidate['id']}", inc="+".join((
+            "recordings", "artist-credits", "labels", "release-groups", "artist-rels",
+            "recording-level-rels", "work-rels", "work-level-rels")))
+        if not release:
+            continue
+        matched = match_tracks(songs, [track for medium in release.get("media", [])
+                                       for track in medium.get("tracks", [])])
+        if len(matched) * 2 < len(songs):
+            continue
+        detail = sum(len(track["recording"].get("relations", []))
+                     for track in matched.values()) + len(release.get("relations", []))
+        if (bool(detail), len(matched), detail) > (bool(best_score[1]), *best_score):
+            best, best_score = (release, matched), (len(matched), detail)
+        if detail >= 3 * len(songs) and len(matched) == len(songs):
+            break       # detailed enough
+    return best
+
+
+def album_credits(entries):
+    """Credits text for songs of one album: entries are (start ms, stem, Song).
+
+    One section per song, "[start|file name]", with "role<TAB>names" lines."""
+    songs = [song for _, _, song in entries]
+    found = find_release(songs)
+    if not found:
+        return ""
+    release, matched = found
+    group = release.get("release-group") or {}
+    year = (group.get("first-release-date") or release.get("date") or "")[:4]
+    label = next((info["label"]["name"] for info in release.get("label-info", [])
+                  if info.get("label")), "")
+    whole_album, album_players = credit_lines(release.get("relations", []))
+    members = None
+    text = f"# from https://musicbrainz.org/release/{release['id']}\n"
+    detail = 0
+    for i, (start, stem, song) in enumerate(entries):
+        lines, players = credit_lines(
+            matched[i]["recording"].get("relations", []) if i in matched else [])
+        if not players and album_players:
+            lines = whole_album[:album_players] + lines
+        elif not players and year:
+            if members is None:
+                credit = release.get("artist-credit") or []
+                members = line_up(credit[0]["artist"]["id"], year) if credit else []
+            if members:
+                lines += [("", f"The band in {year}")] + members
+        have = {role for role, _ in lines}
+        lines += [line for line in whole_album[album_players:] if line[0] not in have]
+        detail += len(lines)
+        text += f"[{start}|{stem}]\n@title\t{song.title}\n"
+        text += f"@artist\t{song.artist}\n@album\t{song.album}\n"
+        text += f"@year\t{year}\n" if year else ""
+        text += f"@label\t{label}\n" if label else ""
+        text += "".join(f"{role}\t{names}\n" for role, names in lines[:40])
+    return text if detail or year else ""
+
+
+def credits(args):
+    folders = defaultdict(list)
+    for path in find_songs(args.paths, args.exclude):
+        folders[path.parent].append(path)
+    if not folders:
+        sys.exit("No music files found.")
+    todo = [f for f in sorted(folders)
+            if args.force or not (f / CREDITS_FILE).exists()]
+    print(f"{len(folders)} album folders, {len(folders) - len(todo)} already done")
+    counts, began = Counter(), time.monotonic()
+    for number, folder in enumerate(todo, 1):
+        try:
+            albums = defaultdict(list)
+            with ThreadPoolExecutor(4) as pool:
+                songs = list(pool.map(lambda path: attempt_read(path), folders[folder]))
+            for song in filter(None, songs):
+                parts = cue_songs(song)
+                if parts:
+                    albums[song.path.stem] += [(round(start * 1000), song.path.stem, part)
+                                               for start, part in parts]
+                else:
+                    albums[simplify(album_title(song.album))].append(
+                        (0, song.path.stem, song))
+            text = "".join(album_credits(entries) for entries in albums.values())
+            result = "found" if text else "not found"
+            if text and not args.dry_run:
+                save_text(folder / CREDITS_FILE, text)
+        except (LookupFailed, OSError) as error:
+            result = f"failed: {error}"
+        counts[result.split(":")[0]] += 1
+        left = (time.monotonic() - began) / number * (len(todo) - number)
+        print(f"  [{number}/{len(todo)}, {duration(left)} left]  {result:<10} "
+              f"{folder.parent.name}/{folder.name}", flush=True)
+    print(", ".join(f"{n} {what}" for what, n in counts.items()))
+    return 1 if counts["failed"] else 0
+
+
+def attempt_read(path):
+    try:
+        return read_song(path)
+    except ValueError:
+        return None
+
+
 def copy(args):
     """Copy lyrics to another copy of the library, such as the player's."""
     source, target = args.source.resolve(), args.target.resolve()
@@ -518,6 +895,13 @@ def copy(args):
         else:
             save(other, lyrics)
             counts["copied"] += 1
+    for sheet in source.rglob(CREDITS_FILE):
+        other = target / sheet.relative_to(source)
+        if other.parent.is_dir() and not other.exists():
+            save_text(other, sheet.read_text("utf-8"))
+            counts["credits"] += 1
+    if counts["credits"]:
+        print(f"{counts['credits']} credits files copied")
     print(f"{counts['copied']} lyrics files copied, {counts['there']} already there, "
           f"{counts['elsewhere']} for songs that are not in {target}")
     if counts["elsewhere"] and not counts["copied"] + counts["there"]:
@@ -640,6 +1024,10 @@ def wizard():
     result = fetch(argparse.Namespace(paths=[folder], exclude=exclude, force=False,
                                       upgrade=upgrade, offline=False, dry_run=False,
                                       jobs=4))
+    if ask_yes("\nGet album credits too (who plays, sings, wrote and produced)?\n"
+               "Album and artist names are sent to musicbrainz.org."):
+        result = credits(argparse.Namespace(paths=[folder], exclude=exclude,
+                                            force=False, dry_run=False)) or result
     if result == 0:
         finish(folder, on_player)
     return result
@@ -654,7 +1042,8 @@ def main():
     p = commands.add_parser("fetch", help="get lyrics for songs that have none")
     p.add_argument("paths", nargs="+", type=Path, help="songs, albums or a library")
     p.add_argument("--upgrade", action="store_true",
-                   help="also retry songs that only have untimed lyrics")
+                   help="also retry songs that only have untimed lyrics, or "
+                        "that this tool saved without word timing")
     p.add_argument("--force", action="store_true",
                    help="look up every song and replace its lyrics file "
                         "(timed lyrics are never replaced by untimed ones)")
@@ -666,6 +1055,15 @@ def main():
     p.add_argument("--exclude", action="append", default=[], metavar="FOLDER",
                    help="skip folders with this name, e.g. Audiobooks (repeatable)")
     p.set_defaults(run=fetch)
+
+    p = commands.add_parser(
+        "credits", help="get credits (players, writers, producers) for albums")
+    p.add_argument("paths", nargs="+", type=Path)
+    p.add_argument("--force", action="store_true", help="redo albums that have them")
+    p.add_argument("--dry-run", action="store_true", help="look up, write nothing")
+    p.add_argument("--exclude", action="append", default=[], metavar="FOLDER",
+                   help="skip folders with this name")
+    p.set_defaults(run=credits)
 
     p = commands.add_parser("status", help="show lyrics coverage per album")
     p.add_argument("paths", nargs="+", type=Path)
@@ -693,7 +1091,7 @@ def main():
     for path in folders:
         if not path.exists():
             parser.error(f"{path} does not exist")
-    if args.command == "fetch" and not shutil.which("ffprobe"):
+    if args.command in ("fetch", "credits") and not shutil.which("ffprobe"):
         parser.error("ffprobe is needed to read song tags (install ffmpeg)")
     sys.exit(args.run(args))
 

@@ -48,8 +48,8 @@ class Matching(unittest.TestCase):
     def test_prefers_timed_then_album_then_duration(self):
         plain = record(syncedLyrics=None)
         other = record(albumName="Best Of", syncedLyrics="[00:01.00] other")
-        self.assertEqual(rb.pick(song(), [plain, other]).text, "[00:01.00] other\n")
-        self.assertEqual(rb.pick(song(), [other, record()]).text, TIMED + "\n")
+        self.assertEqual(rb.pick(song(), [plain, other]).text, rb.MADE_BY + "[00:01.00] other\n")
+        self.assertEqual(rb.pick(song(), [other, record()]).text, rb.MADE_BY + TIMED + "\n")
 
     def test_wrong_duration_is_not_used_as_timed(self):
         self.assertEqual(rb.pick(song(), [record(duration=9)]).kind, "plain")
@@ -60,10 +60,71 @@ class Matching(unittest.TestCase):
         self.assertIsNone(rb.pick(song(), [record(artistName="Others")]))
         self.assertIsNone(rb.pick(song(), [record(trackName="Song (Live)")]))
 
+    def test_timed_for_a_longer_version(self):
+        late = record(syncedLyrics=TIMED + "\n[01:00.00] Third")
+        self.assertEqual(rb.pick(song(), [late]).kind, "plain")
+        # an empty end marker does not count
+        marker = record(syncedLyrics=TIMED + "\n[01:00.00]")
+        self.assertEqual(rb.pick(song(), [marker]).kind, "timed")
+
+    def test_records_without_words(self):
+        for text in ("Artist: Band\nTitle: Song", "[00:01.00]"):
+            r = record(syncedLyrics=None, plainLyrics=text)
+            self.assertIsNone(rb.pick(song(), [r]), text)
+
+    def test_word_timing(self):
+        words = """version: '1.0'
+metadata:
+  title: Song
+lines:
+- text: 'It''s: me'
+  start_ms: 500
+  end_ms: 1200
+  words:
+  - text: 'It''s: '
+    start_ms: 500
+  - text: me
+    start_ms: 900
+- text: Again
+  start_ms: 9000
+  words:
+  - text: Again
+    start_ms: 9000
+plain: |-
+  It's: me
+"""
+        want = "[00:00.50]<00:00.50>It's: <00:00.90>me\n[00:01.20]\n" \
+               "[00:09.00]<00:09.00>Again"
+        self.assertEqual(rb.word_timed(words), want)
+        self.assertEqual(rb.word_timed("lines:\n- text: |-\n    odd\n"), "")
+        self.assertEqual(rb.word_timed(None), "")
+        s = song(duration=10)
+        found = rb.pick(s, [record(duration=10), record(
+            duration=10, albumName="Other", lyricsfile=words)])
+        self.assertEqual(found.text, rb.MADE_BY + want + "\n")
+
+    def test_studio_title(self):
+        for raw, want in {
+            "Song (Live at The Hall, Town, 2/21/71)": "Song",
+            "Song (McGaw Hall, Evanston, 11/01/73)": "Song", "Song [Demo]": "Song",
+            "Song (1969 Mix)": "Song", "Song (Club Remix)": "Song (Club Remix)",
+            "Live Forever": "Live Forever", "Song (Part 2)": "Song (Part 2)",
+        }.items():
+            self.assertEqual(rb.studio_title(raw), want)
+        live = song(title="Song (Live)", duration=900)
+        self.assertEqual(rb.pick_words(live, [record()]).kind, "plain")
+
     def test_accents_case_and_doubled_fields(self):
         s = song(title="Déjà Vu", artist="The Bänd")
         r = record(trackName="deja vu\x1fdeja vu", artistName="Band")
         self.assertEqual(rb.pick(s, [r]).kind, "timed")
+
+    def test_title_of_embedded_cover_is_ignored(self):
+        s = rb.song_from_probe(Path("a"), {
+            "streams": [{"codec_type": "video", "tags": {"title": "cover.jpg"}},
+                        {"codec_type": "audio", "tags": {"ARTIST": "Band"}}],
+            "format": {"tags": {"TITLE": "Song"}}})
+        self.assertEqual((s.title, s.artist), ("Song", "Band"))
 
     def test_embedded_tag_variants(self):
         for key in ("lyrics-eng", "LYRICS", "UNSYNCEDLYRICS", "USLT"):
@@ -71,10 +132,34 @@ class Matching(unittest.TestCase):
             self.assertEqual(s.embedded, "hey", key)
 
 
+class Credits(unittest.TestCase):
+    def test_lines(self):
+        artist = lambda name: {"name": name}
+        lines, players = rb.credit_lines([
+            {"type": "producer", "artist": artist("P"), "attributes": []},
+            {"type": "instrument", "artist": artist("A"),
+             "attributes": ["guest", "drums (drum set)"]},
+            {"type": "vocal", "artist": artist("B"), "attributes": ["lead vocals"]},
+            {"type": "instrument", "artist": artist("B"), "attributes": ["guitar"]},
+            {"type": "performance", "work": {"relations": [
+                {"type": "composer", "artist": artist("A")},
+                {"type": "lyricist", "artist": artist("A")}]}}])
+        self.assertEqual(lines, [("lead vocals, guitar", "B"), ("drums", "A"),
+                                 ("written by", "A"), ("produced by", "P")])
+        self.assertEqual(players, 2)
+
+    def test_album_title(self):
+        for raw, want in {"Yanqui U.X.O. [PCD-5680]": "Yanqui U.X.O.",
+                          "2001 - Album (Deluxe Edition)": "Album",
+                          "City (DYMC-029)": "City", "1989": "1989", "(What's the Story)": "(What's the Story)",
+                          }.items():
+            self.assertEqual(rb.album_title(raw), want)
+
+
 class CueSheets(unittest.TestCase):
     def test_shift(self):
         text = "[ti:x]\n[offset:+500]\n[00:01.00][00:09.00]<00:01.00>Hey <00:01.50>you"
-        self.assertEqual(rb.shift(text, 100, 105), [(100.5, "Hey you")])
+        self.assertEqual(rb.shift(text, 100, 105), [(100.5, "<01:40.50>Hey <01:41.00>you")])
 
 
 class FakeLrclib(BaseHTTPRequestHandler):
@@ -163,10 +248,11 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.files(),
                          {"Timed.lrc", "Untimed.txt", "Quiet.lrc", "Busy.lrc"})
-        self.assertEqual((self.album / "Timed.lrc").read_text(), TIMED + "\n")
+        self.assertEqual((self.album / "Timed.lrc").read_text(),
+                         rb.MADE_BY + TIMED + "\n")
         self.assertIn("1 not found", result.stdout)
         self.assertIn("1 no title/artist tag", result.stdout)
-        self.assertEqual({h[2] for h in FakeLrclib.hits}, {"rblyrics/1.0"})
+        self.assertEqual({h[2] for h in FakeLrclib.hits}, {rb.USER_AGENT})
 
         # a second run only retries what is missing
         FakeLrclib.hits.clear()
@@ -210,7 +296,7 @@ class CommandLine(unittest.TestCase):
         self.assertIn("That is not a folder", result.stdout)
         self.assertIn("1 songs: 0 with timed", result.stdout)
         self.assertEqual((self.files(), FakeLrclib.hits), (set(), []))
-        result = self.run_cli(answers=f"{folder}\n\n\nn\n")
+        result = self.run_cli(answers=f"{folder}\n\n\nn\nn\n")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.files(), {"Timed.lrc"})
         self.assertFalse((books / "Book.lrc").exists())
@@ -238,7 +324,7 @@ class CommandLine(unittest.TestCase):
         result = self.run_cli("fetch")
         self.assertIn("1 of 2 songs timed", result.stdout)
         self.assertEqual((self.album / "Whole.lrc").read_text(),
-                         "[00:00.00]\n[00:00.20]\n[00:00.70]First\n"
+                         rb.MADE_BY + "[00:00.00]\n[00:00.20]\n[00:00.70]First\n"
                          "[00:01.20]Second\n")
 
     def test_release_beyond_the_search_results(self):

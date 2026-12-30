@@ -2,7 +2,7 @@
 
 Follow the lyrics of an album as it plays, on the Aigo Eros Q / K.
 
-![Title card and lyrics in the Twist theme, and with album colours](docs/screens.png)
+![Title card, lyrics lighting up word by word, and credits](docs/screens.png)
 
 - `plugin/` - the Rockbox plugin, opened from Now Playing
 - `cli/rblyrics` - gets lyrics for the albums in your library
@@ -42,6 +42,11 @@ before it starts. The same without questions:
     cli/rblyrics status /path/to/Music      # coverage per album
     cli/rblyrics copy   ~/Music /path/to/player/Music
 
+Where LRCLIB knows the time of every word, the file has it too, and the plugin
+lights up each word as it is sung. (Backing vocals, in brackets, are dimmer.)
+Live takes and demos without lyrics of their own get the studio song's words,
+untimed.
+
 `copy` brings lyrics prepared on the computer to albums that are already on the
 player. Both need the same folder layout; better lyrics are never replaced.
 
@@ -61,6 +66,17 @@ LRCLIB is a free service with a rate limit, so requests are paced: allow about
 an hour for 4,500 songs. Answers are kept for 30 days in `~/.cache/rblyrics`, so
 an interrupted run carries on where it stopped.
 
+### Credits
+
+    cli/rblyrics credits /path/to/Music     # the guided mode offers this too
+
+Gets who plays, sings, wrote and produced each song from
+[MusicBrainz](https://musicbrainz.org), which is sent artist and album names, and
+writes an `album.credits` file into each album folder. When only the members of
+the band are known, that is what it says. MusicBrainz allows one request a
+second and is often busy: a big library can take hours, but it can be stopped
+and carried on at any time.
+
 ## 3. Listen
 
 Start an album, then turn the wheel one click in Now Playing.
@@ -70,12 +86,16 @@ Start an album, then turn the wheel one click in Now Playing.
 | Wheel | browse the lyrics; returns to the current line after 6 seconds |
 | Play | pause; while browsing timed lyrics, jump to the selected line |
 | Prev / Next | change track; hold to seek |
+| Hold Play | credits: who plays, sings, wrote and produced |
 | Hold Menu | save this moment (song, time, line) to `/listening-moments.txt` |
 | Menu | text size, lyrics timing, background, keep screen on |
 | Back | back to Now Playing |
 
 The colours and font follow the current theme. *Background* switches to colours
 from the album cover, *Text Size* to larger or smaller lettering.
+
+Credits also appear on the title card and during long instrumental breaks. An
+album stored as one file is shown song by song once it has credits.
 
 *Lyrics Timing* fixes a song whose lyrics run early or late, and saves the
 correction in its `.lrc` file. *Keep Screen On* is on by default; turn it off to
