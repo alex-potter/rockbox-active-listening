@@ -7,6 +7,8 @@ the Active Listening plugin and Rockbox's own lrcplayer look for them.
   rblyrics                                   guided: finds the player and asks
   rblyrics fetch  /media/sdcard/Music        get what is missing
   rblyrics status /media/sdcard/Music        show coverage per album
+  rblyrics copy   ~/Music /media/sdcard/Music
+                                             lyrics prepared on the computer
 
 Sources, in order: lyrics embedded in the song's tags (if timed), LRCLIB
 (https://lrclib.net), then untimed embedded lyrics.
@@ -17,6 +19,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -87,17 +90,22 @@ def find_songs(paths, exclude=()):
 
 def existing(path):
     """What is already there for a song: a Lyrics kind, or None."""
+    lyrics = read_lyrics(path)
+    return lyrics.kind if lyrics else None
+
+
+def read_lyrics(path):
     for suffix in (".lrc", ".txt"):
         try:
             text = path.with_suffix(suffix).read_text("utf-8", "replace")
         except OSError:
             continue
         if TIMED.search(text):
-            return "timed"
+            return Lyrics("timed", text)
         if re.search(r"^\[au:\s*instrumental", text, re.M | re.I):
-            return "instrumental"
+            return Lyrics("instrumental", text)
         if text.strip():
-            return "plain"
+            return Lyrics("plain", text)
     return None
 
 
@@ -407,7 +415,7 @@ LABELS = {"timed": "timed", "plain": "untimed", "instrumental": "instrumental",
 def duration(seconds):
     minutes = round(seconds / 60)
     if minutes < 1:
-        return "under 1 min"
+        return "1 min"
     return f"{minutes // 60} h {minutes % 60} min" if minutes >= 60 else f"{minutes} min"
 
 
@@ -493,6 +501,30 @@ def status(args):
     return 0
 
 
+def copy(args):
+    """Copy lyrics to another copy of the library, such as the player's."""
+    source, target = args.source.resolve(), args.target.resolve()
+    there = {song.with_suffix("") for song in find_songs([target])}
+    counts = Counter()
+    for song in find_songs([source], args.exclude):
+        lyrics = read_lyrics(song)
+        if not lyrics:
+            continue
+        other = target / song.relative_to(source)
+        if other.with_suffix("") not in there:
+            counts["elsewhere"] += 1
+        elif RANK[existing(other)] >= RANK[lyrics.kind]:
+            counts["there"] += 1
+        else:
+            save(other, lyrics)
+            counts["copied"] += 1
+    print(f"{counts['copied']} lyrics files copied, {counts['there']} already there, "
+          f"{counts['elsewhere']} for songs that are not in {target}")
+    if counts["elsewhere"] and not counts["copied"] + counts["there"]:
+        print("Both folders must have the same layout, e.g. Artist/Album/Song.")
+    return 0
+
+
 # --- guided mode -----------------------------------------------------------
 
 NOT_MUSIC = re.compile(r"audio\s*books?|podcasts?|soundscapes?|voice|recordings?", re.I)
@@ -518,36 +550,62 @@ def ask_yes(question, default=True):
 
 
 def choose_folder():
-    places = find_players()
-    home = Path.home() / "Music"
-    if home.is_dir() and any(home.iterdir()):
-        places.append(home)
-    if places:
-        print("Where is your music?")
-        for number, place in enumerate(places, 1):
-            print(f"  {number}. {place}")
-        print("  or type the path of another folder")
-    else:
-        print("No connected Rockbox player found. If yours is plugged in, open it in\n"
-              "your file manager first, or type the path of your music folder.")
+    """(music folder, whether it is on a player)"""
+    players = find_players()
+    print("Where is the music?")
+    for number, place in enumerate(players, 1):
+        print(f"  {number}. The player: {place}")
+    library = len(players) + 1
+    print(f"  {library}. A library on this computer (no player needed)")
+    if not players:
+        print("No player found. If yours is plugged in, open it in your file manager "
+              "first.")
     while True:
-        answer = input("> ").strip().strip("'\"")
-        if not answer and places:
-            return places[0]
-        if answer.isdigit() and 1 <= int(answer) <= len(places):
-            return places[int(answer) - 1]
-        path = Path(answer).expanduser()
-        if answer and path.is_dir():
+        answer = input("Choose [1]: ").strip() or "1"
+        if answer.isdigit() and 1 <= int(answer) <= len(players):
+            return players[int(answer) - 1], True
+        if answer == str(library):
+            return choose_library(), False
+        if Path(answer).expanduser().is_dir():      # a path is fine here too
+            return Path(answer).expanduser(), False
+        print(f"Type a number from 1 to {library}.")
+
+
+def choose_library():
+    home = Path.home() / "Music"
+    default = home if home.is_dir() and any(home.iterdir()) else None
+    while True:
+        hint = f" [{default}]" if default else ""
+        answer = input(f"Folder with your music{hint}: ").strip().strip("'\"")
+        path = Path(answer).expanduser() if answer else default
+        if path and path.is_dir():
             return path
         print("That is not a folder. Try again, or press Ctrl+C to leave.")
 
 
+def finish(folder, on_player):
+    if on_player:
+        print("\nDone. Eject the player before you unplug it.")
+        return
+    print("\nDone. The lyrics files are next to the songs, so they come along when\n"
+          "you copy albums to the player.")
+    for player in find_players():
+        if os.access(player, os.W_OK) and ask_yes(
+                f"Copy the lyrics to {player} for songs already on it?"):
+            copy(argparse.Namespace(source=folder, target=player, exclude=[]))
+            print("Eject the player before you unplug it.")
+            return
+    print("For albums already on the player, connect it and run:\n"
+          f"  rblyrics copy {shlex.quote(str(folder))} PLAYER_MUSIC_FOLDER")
+
+
 def wizard():
     print("rblyrics: get lyrics for your music library\n")
-    folder = choose_folder()
+    folder, on_player = choose_folder()
     if not os.access(folder, os.W_OK):
-        print(f"\n{folder} is read-only, so lyrics cannot be saved there.\n"
-              "Unplug the player, connect it again and start over.")
+        print(f"\n{folder} is read-only, so lyrics cannot be saved there."
+              + ("\nUnplug the player, connect it again and start over."
+                 if on_player else ""))
         return 1
 
     exclude = []
@@ -568,10 +626,11 @@ def wizard():
         "Also look for timed lyrics for the untimed ones?")
     todo = have[None] + (have["plain"] if upgrade else 0)
     if not todo:
-        print("Nothing to do.")
+        print("Every song has been done.")
+        finish(folder, on_player)
         return 0
 
-    print(f"\nThis looks up {todo} songs, which takes up to {duration(todo * PACE.gap)}.\n"
+    print(f"\nThis looks up {todo} songs, which takes about {duration(todo * PACE.gap)}.\n"
           "The title, artist, album and length of each song are sent to lrclib.net.\n"
           "A small lyrics file is saved next to each song; the songs themselves are\n"
           "not changed. You can stop with Ctrl+C and carry on another time.")
@@ -582,7 +641,7 @@ def wizard():
                                       upgrade=upgrade, offline=False, dry_run=False,
                                       jobs=4))
     if result == 0:
-        print("\nDone. Eject the player before you unplug it.")
+        finish(folder, on_player)
     return result
 
 
@@ -614,6 +673,14 @@ def main():
                    help="skip folders with this name")
     p.set_defaults(run=status)
 
+    p = commands.add_parser(
+        "copy", help="copy lyrics files to another copy of the library")
+    p.add_argument("source", type=Path, help="library that has the lyrics")
+    p.add_argument("target", type=Path, help="same library, e.g. on the player")
+    p.add_argument("--exclude", action="append", default=[], metavar="FOLDER",
+                   help="skip folders with this name")
+    p.set_defaults(run=copy)
+
     args = parser.parse_args()
     if args.command is None:
         if not shutil.which("ffprobe"):
@@ -622,7 +689,8 @@ def main():
             sys.exit(wizard())
         except (KeyboardInterrupt, EOFError):
             sys.exit("\nStopped.")
-    for path in args.paths:
+    folders = [args.source, args.target] if args.command == "copy" else args.paths
+    for path in folders:
         if not path.exists():
             parser.error(f"{path} does not exist")
     if args.command == "fetch" and not shutil.which("ffprobe"):

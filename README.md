@@ -29,15 +29,21 @@ offers to put itself on the Now Playing hotkey, which on the Eros Q is the
 
 ## 2. Get lyrics
 
-Connect the player, open it in your file manager, and run:
+Run it and follow the questions:
 
     cli/rblyrics
 
-It finds the player, asks what to skip, and shows how long it will take before
-it starts. The same without questions:
+It works on a connected player, or on a **music library on your computer** with
+no player around: the lyrics files sit next to the songs and come along when you
+copy albums over. It asks what to skip and tells you how long it will take
+before it starts. The same without questions:
 
     cli/rblyrics fetch  /path/to/Music      # library folder or the SD card
     cli/rblyrics status /path/to/Music      # coverage per album
+    cli/rblyrics copy   ~/Music /path/to/player/Music
+
+`copy` brings lyrics prepared on the computer to albums that are already on the
+player. Both need the same folder layout; better lyrics are never replaced.
 
 This writes `Song.lrc` (timed) or `Song.txt` (untimed) next to each song. Run it
 again at any time: only songs without lyrics are looked up. Lyrics come from the

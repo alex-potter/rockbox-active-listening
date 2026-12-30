@@ -178,17 +178,39 @@ class CommandLine(unittest.TestCase):
         status = self.run_cli("status").stdout.splitlines()[-1].split()
         self.assertEqual(status, ["2", "1", "1", "2", "total"])
 
+    # the number of the "library" choice depends on what is plugged in here
+    library = property(lambda self: len(rb.find_players()) + 1)
+
+    def test_copy_to_player(self):
+        self.make("Timed")
+        self.make("Computer only")
+        (self.album / "Timed.lrc").write_text("[00:01.00] new\n")
+        (self.album / "Computer only.lrc").write_text("[00:01.00] x\n")
+        source, player = self.album.parent, self.album.parent / "player"
+        (player / "Album").mkdir(parents=True)
+        (player / "Album" / "Timed.mp3").touch()    # another format is fine
+        (player / "Album" / "Timed.txt").write_text("untimed\n")
+        command = [sys.executable, str(SCRIPT), "copy", str(source), str(player),
+                   "--exclude", "player"]
+        out = subprocess.run(command, capture_output=True, text=True).stdout
+        self.assertIn("1 lyrics files copied, 0 already there, 1 for songs", out)
+        self.assertEqual((player / "Album" / "Timed.lrc").read_text(),
+                         "[00:01.00] new\n")
+        self.assertFalse((player / "Album" / "Computer only.lrc").exists())
+        out = subprocess.run(command, capture_output=True, text=True).stdout
+        self.assertIn("0 lyrics files copied, 1 already there", out)
+
     def test_wizard(self):
         self.make("Timed")
         books = self.album / "Audiobooks"
         books.mkdir()
         (books / "Book.flac").write_bytes((self.album / "Timed.flac").read_bytes())
         folder = self.album
-        result = self.run_cli(answers=f"/no/such/folder\n{folder}\ny\nn\n")
+        result = self.run_cli(answers=f"99\n{self.library}\n/no/such/folder\n{folder}\ny\nn\n")
         self.assertIn("That is not a folder", result.stdout)
         self.assertIn("1 songs: 0 with timed", result.stdout)
         self.assertEqual((self.files(), FakeLrclib.hits), (set(), []))
-        result = self.run_cli(answers=f"{folder}\n\n\n")
+        result = self.run_cli(answers=f"{folder}\n\n\nn\n")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.files(), {"Timed.lrc"})
         self.assertFalse((books / "Book.lrc").exists())
