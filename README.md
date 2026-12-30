@@ -16,7 +16,7 @@ Follow the lyrics of an album as it plays, on the Aigo Eros Q / K.
 3. Eject the player, start an album, and open Plugins > Applications >
    active_listening. Press Play to put it on the wheel.
 4. From then on: one click of the wheel in Now Playing for the lyrics, hold Play
-   for the credits.
+   for the credits, Menu for the queue.
 
 ## 1. Install on the player
 
@@ -102,10 +102,11 @@ Start an album, then turn the wheel one click in Now Playing.
 |---|---|
 | Wheel | browse the lyrics; returns to the current line after 6 seconds |
 | Play | pause; while browsing timed lyrics, jump to the selected line |
-| Prev / Next | change track; hold to seek |
+| Prev / Next | change song, also within an album stored as one file; hold to seek |
+| Menu | the queue: scroll with the wheel, Play switches to a song |
 | Hold Play | credits: who plays, sings, wrote and produced |
 | Hold Menu | save this moment (song, time, line) to `/listening-moments.txt` |
-| Menu | text size, lyrics timing, background, keep screen on |
+| Menu, twice | text size, lyrics timing, background, keep screen on |
 | Back | back to Now Playing |
 
 The colours and font follow the current theme. *Background* switches to colours
@@ -129,7 +130,7 @@ save battery. Chinese, Japanese and Korean lyrics need the Rockbox font package.
   tags do not match. `cli/rblyrics status` shows what each album has.
 - **Artist or album still wrong after fixing tags**: Settings > General Settings >
   Database > Update Now.
-- **Lyrics early or late**: Menu > *Lyrics Timing*.
+- **Lyrics early or late**: press Menu twice > *Lyrics Timing*.
 
 ## Building for another version
 

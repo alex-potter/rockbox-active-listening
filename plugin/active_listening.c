@@ -26,6 +26,7 @@
 #define MAX_TEXT     (128*1024)
 #define MAX_WORDS    12000
 #define MAX_CREDITS  48
+#define MAX_PARTS    40
 #define MAX_LINES    1600
 #define MAX_ROWS     3200
 #define MAX_ROW_LEN  200
@@ -153,6 +154,9 @@ static struct {
 
 static bool show_credits;       /* the credits page is open */
 static int  credits_scroll, credits_height;
+static bool show_queue;         /* the list of songs is open */
+static int  queue_at;           /* selected song, counted from 0 */
+static bool queue_loading;      /* some titles still have to be read */
 static bool finished;           /* playback ran out while we were watching */
 static long card_since;         /* tick the song started at */
 static long card_until;         /* tick; 0 = no title card */
@@ -606,6 +610,7 @@ static struct {
     char title[128], artist[128], album[128], year[8], label[64];
     int  part, parts;           /* song within a whole-album file */
     long start, next;           /* ms where this part starts and ends */
+    struct { long start; char title[72]; } song[MAX_PARTS];
 } credits;
 
 static int keep_credit_text(const char *text)
@@ -623,7 +628,7 @@ static void load_credits(long elapsed)
 {
     static char line[1024];
     char path[MAX_PATH], stem[MAX_PATH], *p;
-    bool wanted = false;
+    bool wanted = false, listed = false;
     int fd;
 
     rb->memset(&credits, 0, sizeof(credits));
@@ -647,14 +652,18 @@ static void load_credits(long elapsed)
         {
             char *name = rb->strchr(line, '|'), *end = rb->strrchr(line, ']');
             long start;
-            wanted = false;
+            wanted = listed = false;
             if (!name || !end || end < name)
                 continue;
             *end = '\0';
             if (rb->strcmp(name + 1, stem))
                 continue;
             start = rb->atoi(line + 1);
+            if (credits.parts >= MAX_PARTS)
+                break;
+            credits.song[credits.parts].start = start;
             credits.parts++;
+            listed = true;
             if (start <= elapsed || credits.parts == 1)
             {
                 wanted = true;
@@ -666,12 +675,17 @@ static void load_credits(long elapsed)
             else if (credits.next < 0)
                 credits.next = start;
         }
+        else if (listed && !rb->strncmp(line, "@title\t", 7))
+        {
+            rb->strlcpy(credits.song[credits.parts-1].title, line + 7,
+                        sizeof(credits.song[0].title));
+            if (wanted)
+                rb->strlcpy(credits.title, line + 7, sizeof(credits.title));
+        }
         else if (wanted && (p = rb->strchr(line, '\t')))
         {
             *p++ = '\0';
-            if (!rb->strcmp(line, "@title"))
-                rb->strlcpy(credits.title, p, sizeof(credits.title));
-            else if (!rb->strcmp(line, "@artist"))
+            if (!rb->strcmp(line, "@artist"))
                 rb->strlcpy(credits.artist, p, sizeof(credits.artist));
             else if (!rb->strcmp(line, "@album"))
                 rb->strlcpy(credits.album, p, sizeof(credits.album));
@@ -1008,6 +1022,112 @@ static void time_text(char *buf, size_t size, long ms)
     rb->snprintf(buf, size, "%ld:%02ld", ms / 60000, ms / 1000 % 60);
 }
 
+/* ---- the queue: what is playing before and after this song ------------
+ * A file that holds a whole album is listed as the songs inside it. */
+
+static int queue_parts(void) { return MAX(credits.parts, 1); }
+
+static int queue_length(void)
+{
+    return rb->playlist_amount() + queue_parts() - 1;
+}
+
+/* The song that is playing */
+static int queue_current(void)
+{
+    return rb->playlist_get_display_index() - 1 + MAX(credits.part - 1, 0);
+}
+
+/* Place in the playlist of the n-th song; *part is its place in the file that
+ * is playing, or -1 if it is another file. */
+static int queue_find(int n, int *part)
+{
+    int file = rb->playlist_get_display_index() - 1;
+
+    *part = -1;
+    if (n >= file + queue_parts())
+        n -= queue_parts() - 1;
+    else if (n >= file)
+    {
+        *part = n - file;
+        n = file;
+    }
+    return (n + rb->playlist_get_first_index(NULL)) % MAX(rb->playlist_amount(), 1);
+}
+
+/* Title from the file's tags. Reading those takes a moment, so only one is
+ * read per frame, and the file name stands in until then. */
+static const char *queue_title(int n)
+{
+    static struct { int index; uint32_t file; char title[96]; } cache[16];
+    static struct playlist_track_info info;
+    static struct mp3entry id3;
+    char *name, *dot;
+    int part, index = queue_find(n, &part), slot = index % ARRAYLEN(cache), fd;
+    uint32_t file = 5381;
+
+    if (part >= 0 && credits.parts > 1)
+        return credits.song[part].title;
+    if (rb->playlist_get_track_info(NULL, index, &info) < 0)
+        return "";
+    for (name = info.filename; *name; name++)
+        file = file * 33 + (unsigned char)*name;
+    if (cache[slot].index == index + 1 && cache[slot].file == file)
+        return cache[slot].title;
+
+    name = rb->strrchr(info.filename, '/');
+    name = name ? name + 1 : info.filename;
+    if (!queue_loading)
+    {
+        queue_loading = true;
+        cache[slot].index = index + 1;
+        cache[slot].file = file;
+        fd = rb->open(info.filename, O_RDONLY);
+        if (fd >= 0)
+        {
+            if (rb->get_metadata(&id3, fd, info.filename) &&
+                id3.title && id3.title[0])
+                name = id3.title;
+            rb->close(fd);
+        }
+        if (name != id3.title && (dot = rb->strrchr(name, '.')))
+            *dot = '\0';
+        rb->strlcpy(cache[slot].title, name, sizeof(cache[slot].title));
+        return cache[slot].title;
+    }
+    dot = rb->strrchr(name, '.');
+    if (dot)
+        *dot = '\0';
+    return name;
+}
+
+static void draw_queue(void)
+{
+    int fh = rb->font_get(font_lyric)->height + 5, rows = VIEW_H / fh;
+    int sh = rb->font_get(font_small)->height;
+    int n = queue_length(), first, i, now = queue_current();
+
+    queue_loading = false;
+    queue_at = MAX(0, MIN(queue_at, n - 1));
+    first = MAX(0, MIN(queue_at - rows / 2, n - rows));
+    for (i = first; i < n && i < first + rows; i++)
+    {
+        int y = VIEW_Y + (i - first) * fh;
+        char number[12];
+        if (i == now)
+        {
+            rb->lcd_set_foreground(blend(col_accent, 230, y));
+            rb->lcd_fillrect(MARGIN - 9, y + 4, 3, fh - 10);
+        }
+        rb->snprintf(number, sizeof(number), "%d", i + 1);
+        draw_clipped(MARGIN, y + (fh - 5 - sh) / 2, 28, number, font_small,
+                     ink(110, y));
+        draw_clipped(MARGIN + 30, y, TEXT_W - 30, queue_title(i), font_lyric,
+                     i == queue_at ? blend(col_accent, 256, y) :
+                     ink(i == now ? 250 : 170, y));
+    }
+}
+
 static void draw_footer(long pos)
 {
     int y = LCD_HEIGHT - 7, w = 0;
@@ -1025,7 +1145,10 @@ static void draw_header(long pos)
     char right[32];
     int y = 8, w;
 
-    if (show_credits)
+    if (show_queue)
+        rb->snprintf(right, sizeof(right), "Queue %d/%d", queue_at + 1,
+                     queue_length());
+    else if (show_credits)
         rb->strcpy(right, "Credits");
     else if (browsing && kind == LYR_SYNCED)
     {
@@ -1042,7 +1165,7 @@ static void draw_header(long pos)
 
     w = text_width(right, rb->strlen(right), font_small);
     draw_clipped(LCD_WIDTH - MARGIN - w, y, w, right, font_small,
-                 show_credits || browsing || seek_to >= 0 || track.paused ?
+                 show_queue || show_credits || browsing || seek_to >= 0 || track.paused ?
                  blend(col_accent, 230, y) : ink(150, y));
     draw_clipped(MARGIN, y, TEXT_W - w - 10, track.title, font_small,
                  ink(170, y));
@@ -1722,6 +1845,35 @@ static int menu(void)
  * Main loop
  * ====================================================================== */
 
+/* Play the selected song of the queue */
+static void queue_play(void)
+{
+    int part, index = queue_find(queue_at, &part);
+
+    show_queue = false;
+    if (part >= 0 && !finished)
+    {
+        if (credits.parts > 1)
+            seek(credits.song[part].start);
+        if (track.paused)
+            rb->audio_resume();
+    }
+    else if (rb->playlist_amount() > 0)
+        rb->playlist_start(index,
+                           part >= 0 && credits.parts > 1 ?
+                           credits.song[part].start : 0, 0);
+}
+
+/* Next or previous song within a whole-album file; false if there is none */
+static bool step_part(int step)
+{
+    int to = credits.part - 1 + step;
+    if (finished || credits.parts < 2 || to < 0 || to >= credits.parts)
+        return false;
+    seek(credits.song[to].start);
+    return true;
+}
+
 static void show_volume(void)
 {
     char msg[32];
@@ -1737,7 +1889,12 @@ static int handle_action(int action)
     {
         case AL_WHEEL_FWD:
         case AL_WHEEL_BACK:
-            if (show_credits)
+            if (show_queue)
+            {
+                queue_at += action == AL_WHEEL_FWD ? 1 : -1;
+                queue_at = MAX(0, MIN(queue_at, queue_length() - 1));
+            }
+            else if (show_credits)
             {
                 credits_scroll += action == AL_WHEEL_FWD ? 30 : -30;
                 credits_scroll = MIN(credits_scroll, credits_height - VIEW_H);
@@ -1747,12 +1904,18 @@ static int handle_action(int action)
                 browse(action == AL_WHEEL_FWD ? 1 : -1);
             break;
         case ACTION_WPS_QUICKSCREEN:
+            show_queue = false;
             if (show_credits)
                 show_credits = false;
             else if (!finished)
                 open_credits();
             break;
         case ACTION_WPS_PLAY:
+            if (show_queue)
+            {
+                queue_play();
+                break;
+            }
             if (finished)
                 break;
             if (browsing && kind == LYR_SYNCED)
@@ -1766,13 +1929,15 @@ static int handle_action(int action)
                 rb->audio_pause();
             break;
         case ACTION_WPS_SKIPNEXT:
-            rb->audio_next();
+            if (!step_part(1))
+                rb->audio_next();
             break;
         case ACTION_WPS_SKIPPREV:
-            if (track.elapsed < 3000)
+            /* the first press goes back to the start of the song */
+            if (track.elapsed >= (credits.parts > 1 ? credits.start : 0) + 3000)
+                seek(credits.parts > 1 ? credits.start : 0);
+            else if (!step_part(-1))
                 rb->audio_prev();
-            else
-                seek(0);
             break;
         case ACTION_WPS_SEEKFWD:
         case ACTION_WPS_SEEKBACK:
@@ -1807,9 +1972,19 @@ static int handle_action(int action)
                 save_moment();
             break;
         case ACTION_WPS_MENU:
-            return menu();
+            if (show_queue)     /* second press: the settings */
+            {
+                show_queue = false;
+                return menu();
+            }
+            show_queue = true;
+            show_credits = browsing = false;
+            queue_at = queue_current();
+            break;
         case ACTION_WPS_BROWSE:
-            if (show_credits)
+            if (show_queue)
+                show_queue = false;
+            else if (show_credits)
                 show_credits = false;
             else if (browsing)  /* first press returns to the live line */
                 browsing = false;
@@ -1930,8 +2105,9 @@ static int run(void)
 
         pos = seek_to >= 0 ? seek_to : track.elapsed;
         current = browsing ? browse_line : kind == LYR_SYNCED ? line_at(pos) : 0;
-        card = (card_until || kind < LYR_PLAIN) && !show_credits;
-        moving = !finished && !card && !show_credits &&
+        card = (card_until || kind < LYR_PLAIN) && !show_credits &&
+               !show_queue;
+        moving = !finished && !card && !show_credits && !show_queue &&
                  update_scroll(current, pos, ticks);
 
         /* redraw only if something visible changed: saves battery */
@@ -1945,10 +2121,17 @@ static int run(void)
         else if (!card && kind == LYR_SYNCED)
             state = state * 31 + sung_up_to(current, pos);
         state = state * 31 + (card ? card_note() : 0) + show_credits;
+        state = state * 31 + (show_queue ? queue_current() * 512 + queue_at + 1 : 0);
         if (state != last_state || moving || redraw)
         {
             draw_background();
-            if (finished)
+            if (show_queue)
+            {
+                draw_queue();
+                draw_header(pos);
+                draw_footer(pos);
+            }
+            else if (finished)
                 draw_finished();
             else
             {
@@ -1969,7 +2152,7 @@ static int run(void)
             draw_toast();
             rb->lcd_update();
             last_state = state;
-            redraw = false;
+            redraw = show_queue && queue_loading;   /* read the next title */
         }
 
         action = rb->get_custom_action(CONTEXT_PLUGIN, moving ? HZ/33 : HZ/20,
