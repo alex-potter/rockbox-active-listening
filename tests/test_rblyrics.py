@@ -151,9 +151,19 @@ class Credits(unittest.TestCase):
     def test_album_title(self):
         for raw, want in {"Yanqui U.X.O. [PCD-5680]": "Yanqui U.X.O.",
                           "2001 - Album (Deluxe Edition)": "Album",
-                          "City (DYMC-029)": "City", "1989": "1989", "(What's the Story)": "(What's the Story)",
+                          "City (DYMC-029)": "City", "1989": "1989", "HUMBLE. - Single": "HUMBLE.",
+                          "Zoolook (Polydor, 28MM 0413, Japan)": "Zoolook", "(What's the Story)": "(What's the Story)",
                           }.items():
             self.assertEqual(rb.album_title(raw), want)
+
+
+    def test_match_release_by_length(self):
+        songs = [song(title=f"Part {n}", duration=100 * n) for n in (1, 2, 3)]
+        disc = [{"title": f"Pt. {n}", "length": 100000 * n + 2000} for n in (1, 2, 3)]
+        self.assertEqual(rb.match_release(songs, {"media": [{"tracks": disc}]}),
+                         dict(enumerate(disc)))
+        disc[1]["length"] = 1000
+        self.assertEqual(rb.match_release(songs, {"media": [{"tracks": disc}]}), {})
 
 
 class CueSheets(unittest.TestCase):

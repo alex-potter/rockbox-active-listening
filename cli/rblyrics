@@ -657,12 +657,14 @@ def mb_get(what, **params):
 
 
 def album_title(title):
-    """Without "[2000, PCD-23058]", "(Deluxe Edition)" and a leading year."""
+    """Without "[2000, PCD-23058]", "(Polydor, Japan)", "(Deluxe Edition)" or year."""
     short = re.sub(r"\s*\[[^\]]*\]|\s*\([^)]*\b(edition|remaster(ed)?|deluxe|version|"
                    r"reissue|bonus|disc|cd ?\d*|vinyl|explicit|clean)\b[^)]*\)"
-                   r"|\s*\((?-i:[A-Z]{2,}[A-Z0-9]*)[- ]?\d{2,}\w*\)", "",
+                   r"|\s*\((?-i:[A-Z]{2,}[A-Z0-9]*)[- ]?\d{2,}\w*\)"
+                   r"|\s*\([^)]*,[^)]*\)$", "",
                    re.sub(r"^(19|20)\d\d\s*[-.]\s*", "", title), flags=re.I)
-    return short.strip(" '\"") or title
+    short = re.sub(r"\s+-\s+(single|ep)$", "", short.strip(" '\""), flags=re.I)
+    return short or title
 
 
 def credit_lines(relations):
@@ -715,6 +717,20 @@ def line_up(artist_id, year):
         members.setdefault(relation["artist"]["name"], []).extend(roles)
     return [(", ".join(dict.fromkeys(roles)) or "member", name)
             for name, roles in members.items()]
+
+
+def match_release(songs, release):
+    """{song index: track}: by title, or a whole disc whose lengths all fit."""
+    discs = [medium.get("tracks", []) for medium in release.get("media", [])]
+    matched = match_tracks(songs, [track for disc in discs for track in disc])
+    if len(matched) * 2 < len(songs):
+        for disc in discs:
+            # "Oxygene Part 1" or "Oxygène, Pt. I": then the lengths decide
+            if len(disc) == len(songs) >= 3 and all(
+                    abs((track.get("length") or 0) / 1000 - song.duration) <= 6
+                    for song, track in zip(songs, disc)):
+                return dict(enumerate(disc))
+    return matched
 
 
 def match_tracks(songs, tracks):
@@ -773,8 +789,10 @@ def find_release(songs):
         or {}).get("releases", [])]
     candidates.sort(key=lambda release: (
         release.get("status") != "Official",
-        abs(sum(m.get("track-count", 0) for m in release.get("media", []))
-            - len(songs))))
+        # a folder can be one disc of a set
+        min([abs(medium.get("track-count", 0) - len(songs))
+             for medium in release.get("media", [])] or [99]),
+        len(release.get("media", []))))
     best, best_score = None, (0, 0)
     for candidate in candidates[:3]:
         release = mb_get(f"release/{candidate['id']}", inc="+".join((
@@ -782,8 +800,7 @@ def find_release(songs):
             "recording-level-rels", "work-rels", "work-level-rels")))
         if not release:
             continue
-        matched = match_tracks(songs, [track for medium in release.get("media", [])
-                                       for track in medium.get("tracks", [])])
+        matched = match_release(songs, release)
         if len(matched) * 2 < len(songs):
             continue
         detail = sum(len(track["recording"].get("relations", []))
