@@ -1,0 +1,244 @@
+"""Run with: python3 -m unittest discover tests   (needs ffmpeg)"""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+SCRIPT = Path(__file__).parent.parent / "cli" / "rblyrics"
+sys.dont_write_bytecode = True
+_loader = SourceFileLoader("rblyrics", str(SCRIPT))
+rb = module_from_spec(spec_from_loader("rblyrics", _loader))
+sys.modules["rblyrics"] = rb
+_loader.exec_module(rb)
+
+TIMED = "[00:00.50] First\n[00:01.00] Second"
+
+
+def record(**changes):
+    base = dict(trackName="Song", artistName="Band", albumName="Album",
+                duration=2, instrumental=False, syncedLyrics=TIMED,
+                plainLyrics="First\nSecond")
+    return {**base, **changes}
+
+
+def song(**changes):
+    base = dict(path=Path("x.flac"), title="Song", artist="Band", album="Album",
+                duration=2.0)
+    return rb.Song(**{**base, **changes})
+
+
+class Matching(unittest.TestCase):
+    def test_clean_title(self):
+        for raw, want in {
+            "Song (2009 Remaster)": "Song", "Song - Remastered 2011": "Song",
+            "Song (feat. Someone)": "Song", "Song feat. Someone": "Song",
+            "Song (Live)": "Song (Live)", "Left - Right": "Left - Right",
+            "Defeat": "Defeat", "(Remastered)": "(Remastered)",
+        }.items():
+            self.assertEqual(rb.clean_title(raw), want)
+
+    def test_prefers_timed_then_album_then_duration(self):
+        plain = record(syncedLyrics=None)
+        other = record(albumName="Best Of", syncedLyrics="[00:01.00] other")
+        self.assertEqual(rb.pick(song(), [plain, other]).text, "[00:01.00] other\n")
+        self.assertEqual(rb.pick(song(), [other, record()]).text, TIMED + "\n")
+
+    def test_wrong_duration_is_not_used_as_timed(self):
+        self.assertEqual(rb.pick(song(), [record(duration=9)]).kind, "plain")
+        self.assertIsNone(rb.pick(song(), [record(duration=90)]))
+
+    def test_rejects_other_songs(self):
+        self.assertIsNone(rb.pick(song(), [record(trackName="Song Two")]))
+        self.assertIsNone(rb.pick(song(), [record(artistName="Others")]))
+        self.assertIsNone(rb.pick(song(), [record(trackName="Song (Live)")]))
+
+    def test_accents_case_and_doubled_fields(self):
+        s = song(title="Déjà Vu", artist="The Bänd")
+        r = record(trackName="deja vu\x1fdeja vu", artistName="Band")
+        self.assertEqual(rb.pick(s, [r]).kind, "timed")
+
+    def test_embedded_tag_variants(self):
+        for key in ("lyrics-eng", "LYRICS", "UNSYNCEDLYRICS", "USLT"):
+            s = rb.song_from_probe(Path("a"), {"format": {"tags": {key: "hey"}}})
+            self.assertEqual(s.embedded, "hey", key)
+
+
+class CueSheets(unittest.TestCase):
+    def test_shift(self):
+        text = "[ti:x]\n[offset:+500]\n[00:01.00][00:09.00]<00:01.00>Hey <00:01.50>you"
+        self.assertEqual(rb.shift(text, 100, 105), [(100.5, "Hey you")])
+
+
+class FakeLrclib(BaseHTTPRequestHandler):
+    hits, busy = [], 0
+
+    def do_GET(self):
+        url = urlparse(self.path)
+        title = parse_qs(url.query)["track_name"][0]
+        self.hits.append((url.path, title, self.headers["User-Agent"]))
+        code, body = 404, {}
+        if title == "Broken":
+            code = 400
+        elif title == "Busy" and FakeLrclib.busy < 1:
+            FakeLrclib.busy += 1
+            code = 503
+        elif url.path == "/search":
+            code, body = 200, []
+            if title == "Untimed":
+                body = [record(trackName="Untimed", syncedLyrics=None)]
+            elif title in ("Timed", "Busy"):
+                body = [record(trackName=title)]
+            elif title == "Quiet":
+                body = [record(trackName=title, instrumental=True,
+                               syncedLyrics=None, plainLyrics=None)]
+            elif title == "Common":     # a full page of other versions
+                body = [record(trackName=title, duration=500)] * 20
+        elif title == "Common":
+            code, body = 200, record(trackName=title)
+        data = json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *args):
+        pass
+
+
+class CommandLine(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), FakeLrclib)
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.album = Path(tmp.name, "Album")
+        self.album.mkdir()
+        self.cache = str(Path(tmp.name, ".cache"))
+        FakeLrclib.hits.clear()
+        FakeLrclib.busy = 0
+
+    def make(self, title, ext="flac", **tags):
+        path = self.album / f"{title or 'untagged'}.{ext}"
+        tags = {"title": title, "artist": "Band", "album": "Album", **tags}
+        meta = [a for k, v in tags.items() for a in ("-metadata", f"{k}={v}")]
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                        "anullsrc=r=8000:cl=mono", "-t", "2", *meta, str(path)],
+                       check=True, stdin=subprocess.DEVNULL)
+        return path
+
+    def run_cli(self, *args):
+        port = self.server.server_address[1]
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), *args, str(self.album)],
+            capture_output=True, text=True,
+            env={**os.environ, "RBLYRICS_API": f"http://127.0.0.1:{port}",
+                 "RBLYRICS_GAP": "0", "XDG_CACHE_HOME": self.cache})
+
+    def files(self):
+        return {p.name for p in self.album.iterdir()
+                if p.suffix in (".lrc", ".txt") or p.name.startswith(".")}
+
+    def test_whole_album(self):
+        for title in ("Timed", "Untimed", "Quiet", "Busy", "Unknown"):
+            self.make(title)
+        self.make("", artist="")
+        result = self.run_cli("fetch")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.files(),
+                         {"Timed.lrc", "Untimed.txt", "Quiet.lrc", "Busy.lrc"})
+        self.assertEqual((self.album / "Timed.lrc").read_text(), TIMED + "\n")
+        self.assertIn("1 not found", result.stdout)
+        self.assertIn("1 no title/artist tag", result.stdout)
+        self.assertEqual({h[2] for h in FakeLrclib.hits}, {"rblyrics/1.0"})
+
+        # a second run only retries what is missing
+        FakeLrclib.hits.clear()
+        self.run_cli("fetch")
+        self.assertEqual(FakeLrclib.hits, [])   # the miss is remembered
+        self.cache += "2"
+        self.run_cli("fetch")
+        self.assertEqual({h[1] for h in FakeLrclib.hits}, {"Unknown"})
+        status = self.run_cli("status").stdout.splitlines()[-1].split()
+        self.assertEqual(status, ["2", "1", "1", "2", "total"])
+
+    def test_failure_is_reported(self):
+        self.make("Broken")
+        result = self.run_cli("fetch")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("HTTP 400", result.stdout)
+
+    def test_dry_run_writes_nothing(self):
+        self.make("Timed")
+        self.run_cli("fetch", "--dry-run")
+        self.assertEqual(self.files(), set())
+
+    def test_whole_album_with_cue_sheet(self):
+        self.make("", artist="")
+        (self.album / "Whole.cue").write_text(
+            'PERFORMER "Band"\nTITLE "Album"\nFILE "Whole.wav" WAVE\n'
+            '  TRACK 01 AUDIO\n    TITLE "Unknown"\n    INDEX 01 00:00:00\n'
+            '  TRACK 02 AUDIO\n    TITLE "Timed"\n    INDEX 00 00:00:10\n'
+            '    INDEX 01 00:00:15\n')
+        (self.album / "untagged.flac").rename(self.album / "Whole.flac")
+        result = self.run_cli("fetch")
+        self.assertIn("1 of 2 songs timed", result.stdout)
+        self.assertEqual((self.album / "Whole.lrc").read_text(),
+                         "[00:00.00]\n[00:00.20]\n[00:00.70]First\n"
+                         "[00:01.20]Second\n")
+
+    def test_release_beyond_the_search_results(self):
+        self.make("Common")
+        self.run_cli("fetch")
+        self.assertEqual(self.files(), {"Common.lrc"})
+        self.assertEqual([h[0] for h in FakeLrclib.hits], ["/search", "/get"])
+
+    def test_exclude(self):
+        self.make("Timed")
+        result = self.run_cli("fetch", "--exclude", "x")
+        self.assertIn("1 songs", result.stdout)
+        found = rb.find_songs([self.album.parent], ["album"])
+        self.assertEqual(found, [])
+
+    def test_embedded_lyrics_offline(self):
+        for ext in ("mp3", "flac", "ogg", "m4a"):
+            self.make(f"In {ext}", ext, lyrics=TIMED)
+        self.run_cli("fetch", "--offline")
+        self.assertEqual(self.files(), {f"In {e}.lrc" for e in
+                                        ("mp3", "flac", "ogg", "m4a")})
+        self.assertEqual(FakeLrclib.hits, [])
+
+    def test_timed_lyrics_are_never_downgraded(self):
+        self.make("Untimed")
+        mine = self.album / "Untimed.lrc"
+        mine.write_text("[00:01.00] mine\n")
+        self.run_cli("fetch", "--force")
+        self.assertEqual(self.files(), {"Untimed.lrc"})
+        self.assertEqual(mine.read_text(), "[00:01.00] mine\n")
+
+    def test_upgrade(self):
+        self.make("Timed")
+        (self.album / "Timed.txt").write_text("First\n")
+        self.run_cli("fetch")
+        self.assertEqual(self.files(), {"Timed.txt"})
+        self.run_cli("fetch", "--upgrade")
+        self.assertIn("Timed.lrc", self.files())
+
+
+if __name__ == "__main__":
+    unittest.main()
