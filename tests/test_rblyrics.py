@@ -167,12 +167,12 @@ class Credits(unittest.TestCase):
         self.assertEqual(lines(at("A", "X"), at("B", "Y"), at("A", "X")),
                          [("recorded at", "A, B")])
 
-    def originals(self, *performances):
+    def originals(self, *performances, writers=()):
         relations = [{"type": "performance", "begin": begin, "attributes": attributes,
                       "recording": self.recording("Song", artist)}
                      for artist, begin, attributes in performances]
         with mock.patch.object(rb, "mb_get", return_value={"relations": relations}):
-            return rb.original_artist("id", "Nirvana", "1993")
+            return rb.original_artist("id", "Nirvana", "1993", writers)
 
     def test_original_artist(self):
         bowie = ("Bowie", "1970-04-17", [])
@@ -185,6 +185,13 @@ class Credits(unittest.TestCase):
                                         ("Asia", None, [])), ("Buggles", ""))
         self.assertEqual(self.originals(*[("Holly", "1957", [])] * 3,
                                         *[("Stones", "1964", [])] * 9), ("Holly", "1957"))
+        # the writer sang it too
+        lewis, berry = ("Lewis", "1958-02", []), ("Chuck Berry", "1958-03", [])
+        self.assertEqual(self.originals(lewis, lewis, berry), ("Lewis", "1958"))
+        self.assertEqual(self.originals(lewis, lewis, berry, writers=["Chuck Berry"]),
+                         ("Chuck Berry", "1958"))
+        self.assertIsNone(self.originals(lewis, ("Chuck Berry", None, []), lewis,
+                                         writers=["Chuck Berry"]))
         # not clear who was first
         self.assertIsNone(self.originals(bowie, ("Other", None, [])))
         self.assertIsNone(self.originals(bowie, ("Bowie", None, []), ("Old", "1930", [])))

@@ -736,13 +736,16 @@ def cover_lines(track, year):
     for relation in track["recording"].get("relations", []):
         if relation.get("type") == "performance" and "work" in relation and \
                 "cover" in relation.get("attributes", []):
-            original = original_artist(relation["work"]["id"], credited(track), year)
+            original = original_artist(
+                relation["work"]["id"], credited(track), year,
+                [part["artist"]["name"] for part in relation["work"].get("relations", [])
+                 if part.get("type") in WORK_ROLES and "artist" in part])
             if original:
                 lines.append(("originally by", ", ".join(filter(None, original))))
     return list(dict.fromkeys(lines))[:2]
 
 
-def original_artist(work_id, cover_artist, year):
+def original_artist(work_id, cover_artist, year, writers=()):
     """(artist, year or "") of a song's first recording. None if there is doubt:
     old standards have many recordings that nobody marked as covers."""
     work = mb_get(f"work/{work_id}", inc="recording-rels+artist-credits") or {}
@@ -773,6 +776,16 @@ def original_artist(work_id, cover_artist, year):
     if not (clear and first == ranking[0][0] or
             count[first] >= 3 and "" < begin < "1970"):
         return None
+    # Songwriters who recorded it as well were normally first: Chuck Berry, not
+    # Jerry Lee Lewis. Without a date to prove it, say nothing.
+    singers = {artist for artist in count
+               if any(who(writer) in artist for writer in writers)}
+    if singers and first not in singers:
+        early = [(when, artist) for when, artist in dated
+                 if artist in singers and when[:4] <= begin[:4]]
+        if not early:
+            return None
+        begin, first = min(early)
     if year and ids[first]:     # born or formed after the cover: not the original
         artist = mb_get(f"artist/{ids[first]}") or {}
         if ((artist.get("life-span") or {}).get("begin") or "")[:4] >= year:
