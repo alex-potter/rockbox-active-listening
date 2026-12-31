@@ -29,7 +29,7 @@
 #define MAX_RAW      (128*1024)
 #define MAX_TEXT     (64*1024)
 #endif
-#define MAX_CREDITS  48
+#define MAX_CREDITS  56
 #define MAX_PARTS    40
 #define MAX_LINES    1600
 #define MAX_ROWS     3200
@@ -49,6 +49,7 @@
 #define TOAST_TICKS  (2*HZ)
 #define VOLUME_TICKS (4*HZ)
 #define NOTE_MS      3500    /* how long each credit shows */
+#define LISTEN_CARD_MS 10000 /* the title card of a song without lyrics */
 #define BREAK_IN_MS  600     /* the credits fill the screen this long into */
 #define BREAK_OUT_MS 2000    /* a break, and make way before the singing */
 #define FADE_MS      300
@@ -667,7 +668,7 @@ static void save_offset(void)
  * ====================================================================== */
 
 static struct {
-    char buf[6 * 1024];
+    char buf[8 * 1024];
     int  used;
     struct { short role, names; } line[MAX_CREDITS];
     int  nlines;
@@ -810,19 +811,35 @@ static const char *credit_names(int i)
     return credits.buf + credits.line[i].names;
 }
 
-/* The n-th credit that has a role, going round; -1 if there are none */
-static int nth_credit(int n)
+/* Sentences from Wikipedia, which rblyrics adds as "story<TAB>text" */
+static bool is_story(int i)
+{
+    return !rb->strcmp(credit_role(i), "story");
+}
+
+static int count_credits(bool stories)
 {
     int i, count = 0;
     for (i = 0; i < credits.nlines; i++)
-        count += credit_role(i)[0] != '\0';
-    if (count == 0)
-        return -1;
-    n %= count;
+        count += credit_role(i)[0] && is_story(i) == stories;
+    return count;
+}
+
+/* The n-th story, or credit that has a role; -1 if there are not that many */
+static int nth_of(int n, bool stories)
+{
+    int i;
     for (i = 0; i < credits.nlines; i++)
-        if (credit_role(i)[0] && n-- == 0)
-            break;
-    return i;
+        if (credit_role(i)[0] && is_story(i) == stories && n-- == 0)
+            return i;
+    return -1;
+}
+
+/* The n-th credit, going round; -1 if there are none */
+static int nth_credit(int n)
+{
+    int count = count_credits(false);
+    return count ? nth_of(n % count, false) : -1;
 }
 
 /* The same as "role: names"; false if there are none */
@@ -1306,45 +1323,123 @@ static int gap_progress(int i, long pos)
     return len <= 0 ? 0 : MAX(0, MIN(at, len)) * 256LL / len;
 }
 
-/* When the credits take over in blank line i; returns how many fit */
-static int break_notes(int i, long *from, long *until)
+/* When the credits take over in blank line i; false if it is too short */
+static bool break_window(int i, long *from, long *until)
 {
     /* the title card covers the start of an intro */
     *from = lines[i].time + (i == 0 ? CARD_TICKS * 1000 / HZ : BREAK_IN_MS);
     *until = gap_end(i) - BREAK_OUT_MS;
-    if (!is_blank(i) || *until - *from < NOTE_MS)
-        return 0;
-    return (*until - *from) / NOTE_MS;
+    return is_blank(i) && *until - *from >= NOTE_MS;
 }
 
 #define SHOW_LYRICS -1
 #define SHOW_COVER  -2
 
-/* The credit to show now, SHOW_COVER for a song without credits, or
- * SHOW_LYRICS. Each break carries on where the one before stopped. */
+/* What has been shown so far, so that a break carries on from the last one */
+struct shown { int credits, stories; };
+
+static int note_part;           /* how far the reader is, 0..255 */
+
+/* Time to read it */
+static long note_time(int i)
+{
+    return !is_story(i) ? NOTE_MS :
+           MAX(5000, MIN(12000, 2500 + 50 * (long)rb->strlen(credit_names(i))));
+}
+
+/* Go through credits and stories in turn, from `from` until `until`, or until
+ * all have been shown if `once`. Returns the one at the time `at`, or -1, and
+ * when it starts and ends. */
+static int walk_notes(long from, long until, long at, bool once,
+                      struct shown *shown, long *start, long *end)
+{
+    int ncredits = count_credits(false), found = -1, i;
+    long t = from;
+
+    while (true)
+    {
+        int story = nth_of(shown->stories, true), credit = -1;
+        if (story >= 0 && t + note_time(story) > until)
+            story = -1;     /* no time to read it: keep it for the next break */
+        if (ncredits > 0 && t + NOTE_MS <= until &&
+            !(once && shown->credits >= ncredits))
+            credit = nth_credit(shown->credits);
+        if (story >= 0 && (credit < 0 || shown->stories < shown->credits))
+        {
+            i = story;
+            shown->stories++;
+        }
+        else if (credit >= 0)
+        {
+            i = credit;
+            shown->credits++;
+        }
+        else
+            break;
+        if (at >= t)
+        {
+            found = i;
+            *start = t;
+            *end = t + note_time(i);
+        }
+        t += note_time(i);
+    }
+    if (found >= 0 && *end == t && !once)
+        *end = until;       /* the last one stays */
+    return found >= 0 && at < *end ? found : -1;
+}
+
+/* The credit or story to show now, SHOW_COVER for a song without any, or
+ * SHOW_LYRICS */
 static int break_credit(int current, long pos, int *strength)
 {
-    long from, until, at = pos + offset_ms, start, end;
-    int i, n, count, before = 0;
+    struct shown shown = { 0, 0 };
+    long from, until, at = pos + offset_ms, start = 0, end = 0;
+    int i, note;
 
-    if (browsing || kind != LYR_SYNCED || nlines == 0)
+    if (browsing || kind != LYR_SYNCED || nlines == 0 ||
+        !break_window(current, &from, &until) || at < from || at >= until)
         return SHOW_LYRICS;
-    count = break_notes(current, &from, &until);
-    if (count == 0 || at < from || at >= until)
-        return SHOW_LYRICS;
-    if (nth_credit(0) < 0)
+    if (count_credits(false) + count_credits(true) == 0)
     {
         *strength = MIN(256, MIN(at - from, until - at) * 256 / FADE_MS);
         return have_art || track.album[0] || track.artist[0] ? SHOW_COVER :
                                                                SHOW_LYRICS;
     }
-    n = MIN((at - from) / NOTE_MS, count - 1);
-    start = from + n * NOTE_MS;
-    end = n == count - 1 ? until : start + NOTE_MS;
-    *strength = MIN(256, MIN(at - start, end - at) * 256 / FADE_MS);
     for (i = 0; i < current; i++)
-        before += break_notes(i, &from, &until);
-    return nth_credit(before + n);
+    {
+        long a, b;
+        if (break_window(i, &a, &b))
+            walk_notes(a, b, -1, false, &shown, &start, &end);
+    }
+    note = walk_notes(from, until, at, false, &shown, &start, &end);
+    if (note < 0)
+        return SHOW_LYRICS;
+    *strength = MIN(256, MIN(at - start, end - at) * 256 / FADE_MS);
+    note_part = (at - start) * 256 / MAX(1, end - start);
+    return note;
+}
+
+/* Without lyrics the whole song is a break: the title card, then all there is
+ * to tell, then the card again for a while. SHOW_COVER stands for the card. */
+static int listening_credit(long pos, int *strength)
+{
+    struct shown shown = { 0, 0 };
+    long at = pos - (credits.parts > 1 ? credits.start : 0) - LISTEN_CARD_MS;
+    long total = count_credits(false) * NOTE_MS, start = 0, end = 0;
+    int i, note;
+
+    for (i = 0; (note = nth_of(i, true)) >= 0; i++)
+        total += note_time(note);
+    if (total == 0 || at < 0)
+        return SHOW_COVER;
+    at %= total + 2 * LISTEN_CARD_MS;
+    note = walk_notes(0, total, at, true, &shown, &start, &end);
+    if (note < 0)
+        return SHOW_COVER;
+    *strength = MIN(256, MIN(at - start, end - at) * 256 / FADE_MS);
+    note_part = (at - start) * 256 / MAX(1, end - start);
+    return note;
 }
 
 static void draw_centred(int y, const char *s, int font, unsigned colour)
@@ -1379,7 +1474,8 @@ static void draw_cover(int strength, int dots_y)
 
 static void draw_break(int credit, int strength, int progress)
 {
-    const char *role = credit >= 0 ? credit_role(credit) :
+    const char *role = credit >= 0 && is_story(credit) ? "from Wikipedia" :
+                       credit >= 0 ? credit_role(credit) :
                        track.album[0] ? "from the album" : "by";
     const char *s = credit >= 0 ? credit_names(credit) :
                     track.album[0] ? track.album : track.artist, *p;
@@ -1387,16 +1483,37 @@ static void draw_break(int credit, int strength, int progress)
     int fh = rb->font_get(font)->height;
     int sh = rb->font_get(font_small)->height;
     int dots_y = VIEW_Y + VIEW_H - 24, max_rows, n = 0, y;
+    bool more = false;          /* on the next page */
 
-    draw_dots((LCD_WIDTH - DOTS_W) / 2, dots_y, 0, 256, progress);
+    if (progress >= 0)
+        draw_dots((LCD_WIDTH - DOTS_W) / 2, dots_y, 0, 256, progress);
     if (credit == SHOW_COVER && have_art)
     {
         draw_cover(strength, dots_y);
         return;
     }
-    max_rows = MAX(1, (dots_y - VIEW_Y - sh - 16) / fh);
+    max_rows = MAX(1, (dots_y - VIEW_Y - sh - 10) / fh);
     for (p = s; *p && n < max_rows; n++)
         for (p += fit_text(p, TEXT_W, font); *p == ' '; p++);
+    if (*p && sh < fh)      /* a long story: smaller letters */
+    {
+        font = font_for(s, rb->strlen(s), font_small);
+        fh = rb->font_get(font)->height;
+        max_rows = MAX(1, (dots_y - VIEW_Y - sh - 10) / fh);
+        for (p = s, n = 0; *p && n < max_rows; n++)
+            for (p += fit_text(p, TEXT_W, font); *p == ' '; p++);
+    }
+    if (*p)                 /* still too long: turn pages while it shows */
+    {
+        int rows = n, page;
+        for (; *p; rows++)
+            for (p += fit_text(p, TEXT_W, font); *p == ' '; p++);
+        page = note_part * ((rows + max_rows - 1) / max_rows) / 256;
+        for (n = page * max_rows; n > 0; n--)
+            for (s += fit_text(s, TEXT_W, font); *s == ' '; s++);
+        n = MIN(rows - page * max_rows, max_rows);
+        more = rows > (page + 1) * max_rows;
+    }
 
     y = VIEW_Y + (dots_y - VIEW_Y - sh - 6 - n * fh) / 2;
     draw_centred(y, role, font_small,
@@ -1406,7 +1523,7 @@ static void draw_break(int credit, int strength, int progress)
     {
         char row[MAX_ROW_LEN + 1];
         int len = fit_text(s, TEXT_W, font);
-        if (n == 1)     /* whatever is left, cut if it is too long */
+        if (n == 1 && !more)    /* whatever is left, cut if it is too long */
         {
             draw_centred(y, s, font, ink(strength, y));
             break;
@@ -1616,9 +1733,9 @@ static void draw_credits(void)
         const char *role = credit_role(i);
         if (role[0])
         {
-            draw_clipped(MARGIN, y, TEXT_W, role, font_small,
-                         blend(col_accent, 230, VIEW_Y + y));
-            y = draw_wrapped(MARGIN, y + sh, TEXT_W, 6, credit_names(i),
+            draw_clipped(MARGIN, y, TEXT_W, is_story(i) ? "from Wikipedia" : role,
+                         font_small, blend(col_accent, 230, VIEW_Y + y));
+            y = draw_wrapped(MARGIN, y + sh, TEXT_W, is_story(i) ? 16 : 6, credit_names(i),
                              font_lyric, ink(240, VIEW_Y + y)) + 8;
         }
         else    /* a heading */
@@ -2580,8 +2697,10 @@ static int run(void)
                   tapping ? MIN(tap_line, tap_last(nlines)) : 0;
         card = (card_until || kind < LYR_PLAIN) && !show_credits &&
                !show_queue;
-        credit = card || show_credits || show_queue ? SHOW_LYRICS :
-                 break_credit(current, pos, &strength);
+        credit = show_credits || show_queue || finished ? SHOW_LYRICS :
+                 !card ? break_credit(current, pos, &strength) :
+                 kind < LYR_PLAIN && !card_until ? listening_credit(pos, &strength) :
+                 SHOW_COVER;
         moving = !finished && !card && !show_credits && !show_queue &&
                  update_scroll(current, pos, ticks);
 
@@ -2591,7 +2710,7 @@ static int run(void)
         state = state * 31 + (browsing | track.paused << 1 | card << 2 |
                               finished << 3 | (toast[0] != 0) << 4);
         state = state * 31 + (seek_to >= 0 ? seek_to / 1000 + 1 : 0);
-        if (!card && kind == LYR_SYNCED && is_blank(current))
+        if (credit >= 0 || (!card && kind == LYR_SYNCED && is_blank(current)))
             state = state * 31 + pos / (strength < 256 ? 30 : 100);
         state = state * 31 + credit + 1;
         state = state * 31 + (tapping ? tap_line + 1 : 0);
@@ -2615,11 +2734,12 @@ static int run(void)
                     draw_credits();
                     draw_header(pos);
                 }
-                else if (card)
+                else if (card && credit < 0)
                     draw_track_card();
                 else if (credit != SHOW_LYRICS)
                 {
-                    draw_break(credit, strength, gap_progress(current, pos));
+                    draw_break(credit, strength,
+                               card ? -1 : gap_progress(current, pos));
                     draw_header(pos);
                 }
                 else

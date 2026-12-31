@@ -13,6 +13,9 @@ and who is playing, right on your Rockbox player. No phone, no internet.
   who is on guitar, who wrote it, where it was recorded, what it samples, whose song
   it was first. The lyrics are back before the next line.
   No credits known? Then you see the album cover.
+- **The story behind the song.** Where the title came from, what went wrong in the
+  studio, whose baby you can hear crying: a few sentences from Wikipedia, between the
+  credits. Songs without lyrics get them too, all the way through.
 - **Looks like your theme.** It picks up the colours and font of the theme you
   already use, light or dark. Or take the colours from the album cover.
 - **Your whole library in one go.** One command gets lyrics and credits from
@@ -115,7 +118,7 @@ Start? [Y/n]
   ...
 12 timed
 
-Get album credits too (who plays, sings, wrote and produced)? [Y/n]
+Get album credits and stories too (who plays, who wrote it, and why)? [Y/n]
 
 Done. Eject the player before you unplug it.
 ```
@@ -131,8 +134,12 @@ and it carries on.
 - **On Windows or a Mac?** It is written for them too, but so far only used on Linux.
   Please say so if you hit a snag.
 - **What is sent?** Title, artist, album and length of each song to
-  [LRCLIB](https://lrclib.net), and artist and album names to
-  [MusicBrainz](https://musicbrainz.org) if you want credits. Nothing else.
+  [LRCLIB](https://lrclib.net). If you want credits and stories, artist, album and song
+  names to [MusicBrainz](https://musicbrainz.org) and [Wikipedia](https://en.wikipedia.org).
+  Nothing else.
+- **Is this AI?** The script does not use any. It looks things up, and picks sentences
+  by simple rules: "accidentally" and "daughter" are good, chart positions are not. So
+  now and then it picks a dull or an odd one.
 
 ## 3. Listen
 
@@ -191,8 +198,8 @@ It also works for songs whose timing is wrong all over. The old file is kept as
 `Song.lrc.old`. (If a song is just early or late, use *Lyrics Timing*.)
 
 **Missing or wrong credits?** Add them on [MusicBrainz](https://musicbrainz.org), with
-a free account. The first line of `album.credits` in the album folder has the link to
-the right page. Your change comes along when you run
+a free account. One of the first lines of `album.credits` in the album folder has the
+link to the right page. Your change comes along when you run
 `python3 cli/rblyrics credits --force FOLDER` about a month later, or sooner if you
 delete `~/.cache/rblyrics`.
 
@@ -228,6 +235,10 @@ delete `~/.cache/rblyrics`.
   producers, studios, samples, and the original artist of a cover. When only the
   members of the band are known, that is what it says. `--upgrade` adds what is new to
   files from an earlier version.
+- The stories are sentences from English Wikipedia
+  ([CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)). The first line of
+  `album.credits` links to the articles they come from. Do not like one? Delete its
+  `story` line.
 - The credits are as good as [MusicBrainz](https://musicbrainz.org), which anyone can
   edit. Something wrong or missing? Fix it there, and everybody has it. For covers it
   leaves the original artist out when that is not clear, but old folk and blues songs
@@ -259,7 +270,7 @@ human who wanted to listen to albums.
   2008-2009. It comes with Rockbox, runs on far more players, and can do things this
   plugin does not, such as lyrics from MP3 tags and word by word. The `.lrc` files that
   the script saves work in it too (set its Encoding to UTF-8 for accents).
-- **LRCLIB** and **MusicBrainz**, and everybody who contributes to them.
+- **LRCLIB**, **MusicBrainz** and **Wikipedia**, and everybody who contributes to them.
 - The **Rockbox** developers, and the makers of its themes.
 
 ## Licences

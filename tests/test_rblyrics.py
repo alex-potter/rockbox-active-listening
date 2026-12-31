@@ -165,7 +165,7 @@ class Credits(unittest.TestCase):
         self.assertEqual(lines(sample("forward"), at("The Manor", "Oxfordshire")),
                          [("samples", "Loop by Someone"),
                           ("recorded at", "The Manor, Oxfordshire")])
-        self.assertEqual(lines(sample("backward")), [])     # sampled by the other
+        self.assertEqual(lines(sample("backward")), [("sampled by", "Loop by Someone")])
         self.assertEqual(lines(at("A", "X"), at("B", "Y"), at("A", "X")),
                          [("recorded at", "A, B")])
 
@@ -230,7 +230,7 @@ class Credits(unittest.TestCase):
             args = argparse.Namespace(paths=[Path(folder)], exclude=[], force=False,
                                       upgrade=True, dry_run=False)
             self.assertTrue(rb.outdated(Path(folder)))
-            with mock.patch("builtins.print"):
+            with mock.patch("builtins.print"), mock.patch.object(rb, "wiki", return_value={}):
                 self.assertEqual(rb.credits(args), 0)
             self.assertIn("guitar\tA\nwritten by\tB\noriginally by\tFirst, 1970\n",
                           sheet.read_text())
@@ -252,6 +252,44 @@ class Credits(unittest.TestCase):
                          dict(enumerate(disc)))
         disc[1]["length"] = 1000
         self.assertEqual(rb.match_release(songs, {"media": [{"tracks": disc}]}), {})
+
+
+class Stories(unittest.TestCase):
+    pages = {"Song (Band song)": "1993 single by Other Band", "Song": "1990 song by the Band",
+             "Album": "1990 studio album by Band", "Second": "1990 film by Band"}
+    texts = {"Song": "Intro. The guitar was recorded in a basement because of the noise.\n"
+             "== Background ==\nHe wrote it because his brother borrowed the guitar.\n"
+             "The singer wrote the lyrics in a van after losing the first demo.\n"
+             "The guitar demo was recorded first and peaked at number one in the charts.\n"
+             "== Reception ==\nOne critic loved the guitar demo recorded in the basement.\n",
+             "Album": "== Recording ==\n\"Second\" was accidentally recorded without a drummer.\n"
+             "The drums were recorded in a kitchen because of its echo.\n"}
+
+    def wiki(self, titles, prop, **_):
+        if prop == "extracts":
+            return {"pages": [{"title": titles, "extract": self.texts[titles]}]}
+        return {"pages": [{"title": t, "description": self.pages[t]} if t in self.pages
+                          else {"title": t, "missing": True} for t in titles.split("|")]}
+
+    def test_stories(self):
+        entries = [(0, "a", song(title="Song")), (0, "b", song(title="Second (Live)"))]
+        with mock.patch.object(rb, "wiki", side_effect=self.wiki):
+            text = rb.with_stories("", entries)
+        first, second = text.split("[0|b]")
+        self.assertIn("CC BY-SA 4.0: https://en.wikipedia.org/wiki/Album "
+                      "https://en.wikipedia.org/wiki/Song\n", first)
+        told = lambda part: [line[6:] for line in part.splitlines() if line.startswith("story\t")]
+        self.assertEqual(told(first)[0], "The singer wrote the lyrics in a van after losing "
+                                         "the first demo.")
+        self.assertEqual(told(second)[0], '"Second" was accidentally recorded without a drummer.')
+        everything = " ".join(told(first) + told(second))
+        self.assertEqual(everything.count("kitchen"), 1)
+        for wrong in ("noise", "brother", "charts", "critic"):
+            self.assertNotIn(wrong, everything)
+
+    def test_nothing_known(self):
+        with mock.patch.object(rb, "wiki", return_value={}):
+            self.assertEqual(rb.with_stories("", [(0, "a", song())]), "")
 
 
 class CueSheets(unittest.TestCase):

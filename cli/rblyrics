@@ -655,7 +655,7 @@ def status(args):
 MB_API = os.environ.get("RBLYRICS_MB_API", "https://musicbrainz.org/ws/2")
 MB_PACE = Pace(float(os.environ.get("RBLYRICS_GAP", "1.1")))    # their limit is 1/s
 CREDITS_FILE = "album.credits"
-CREDITS_NOTE = "# with covers, samples and studios\n"      # older files lack it
+CREDITS_NOTE = "# with covers, samples, studios and stories\n"     # older files lack it
 WORK_ROLES = {"composer", "lyricist", "writer"}
 STAFF_ROLES = {"producer": "produced by", "mix": "mixed by",
                "recording": "recorded by", "engineer": "engineer",
@@ -681,12 +681,15 @@ def album_title(title):
 
 def credit_lines(relations):
     """[(role, names)]: performers first, then writers, then the studio."""
-    people, writers, staff, samples, places = {}, [], {}, [], {}
+    people, writers, staff, samples, sampled, places = {}, [], {}, [], [], {}
     for relation in relations:
         kind = relation.get("type")
         if kind == "samples material" and relation.get("direction") == "forward" \
                 and "recording" in relation:
             samples.append(f"{relation['recording']['title']} by "
+                           f"{credited(relation['recording'])}")
+        elif kind == "samples material" and "recording" in relation:
+            sampled.append(f"{relation['recording']['title']} by "
                            f"{credited(relation['recording'])}")
         elif kind == "recorded at" and "place" in relation:
             place = relation["place"]
@@ -723,6 +726,7 @@ def credit_lines(relations):
                       else f"{place}, {area}"))
     elif places:
         lines.append(("recorded at", ", ".join(list(places)[:3])))
+    lines += [("sampled by", song) for song in list(dict.fromkeys(sampled))[:2]]
     return lines, performers
 
 
@@ -921,10 +925,191 @@ def find_release(songs, known=()):
     return best
 
 
+# --- stories: a few sentences from Wikipedia -------------------------------
+
+WIKI_API = os.environ.get("RBLYRICS_WIKI_API", "https://en.wikipedia.org/w/api.php")
+WIKI_PACE = Pace(float(os.environ.get("RBLYRICS_GAP", "0.5")))
+STORIES = 5             # per song
+# Parts of an article that are not about how the music came to be
+DULL_PART = re.compile(
+    r"(critical |commercial )?(reception|performance|response)|charts?|certif|track ?list|"
+    r"personnel|credits|reference|external|see also|notes|further|accolad|awards|sales|"
+    r"release|bibliog|weekly|year-end|sources|footnotes|formats|promotion|tour|"
+    r"music video|cover versions|other versions|live|covers", re.I)
+DULL = re.compile(
+    r"\b(chart(ed|s)?|peaked|certified|billboard|copies|review(er|s|ed)?|critics?|"
+    r"ranked|magazine|acclaim\w*|grammys?|nominat\w+|number one|top \d+|streaming|"
+    r"ratings?|vinyl|reissued?|pre-?orders?|website|press release|liner notes|"
+    r"according to|noted|stated|commented|argued|described)\b", re.I)
+TELLING = re.compile(
+    r"\b(wrote|written|writing|inspired|inspiration|about|named|title[ds]?|originally|"
+    r"record(ed|ing)|demos?|dreams?|first|ideas?|samples?|sampled|improvis\w+|studio|"
+    r"lyrics?|refers?|reference|tribute|dedicated|death|died|father|mother|brother|"
+    r"sister|wife|childhood|child|guitar|drum\w*|piano|riffs?|tun(ing|ed)|take|"
+    r"nights?|hours?|minutes|almost|nearly|refused|secret|hidden|accident\w*|jokes?|"
+    r"books?|novel|film|poem|friends?|because|nightmares?|borrowed|basement|house)\b", re.I)
+SURPRISING = re.compile(
+    r"\b(accident\w*|mistake\w*|inspired|nightmares?|dreams?|dreamed|poem|novel|because|"
+    r"daughter|son|wife|mother|father|brother|sister|died|death|secret\w*|hidden|jokes?|"
+    r"refused|borrowed|basement|bedrooms?|kitchen|bathroom|hallway|heard|named after|"
+    r"originally titled|working title|one day|afternoon|only|never|unlike|crying|"
+    r"apartment|van|drunk|broke|stolen|lost|wrong)\b", re.I)
+DRY = re.compile(
+    r"\b(released|re-released|compilation|box set|b-side|lyric video|album version|"
+    r"music video|length of|composed (of|in)|consists? of|tempo|time signature|key of|"
+    r"produced by|cover version|cover of)\b", re.I)
+# Sentences that need the one before them
+LEANING = re.compile(
+    r"(he|she|they|we|it|i|this|these|those|that|his|her|their|its|both|such|another|"
+    r"however|but|and|also|additionally|in addition|similarly|therefore|meanwhile|then|"
+    r"later|afterwards?|furthermore|moreover|instead|included?|included are|despite|"
+    r"for (this|example|us|him|her)|here|there|in return|shortly after\w*|of \w+ing|"
+    r"others?|as|while|though|although|once|"
+    r"the (latter|former|other|two|three|video|pair|duo|trio|result|process))\b", re.I)
+FILLED = re.compile(r"(subsequently|eventually|ultimately|initially|reportedly|apparently|"
+                    r"notably|in fact|at the time),? ", re.I)
+
+
+def wiki(**params):
+    answer = get(WIKI_API + "?" + urllib.parse.urlencode({
+        "action": "query", "format": "json", "formatversion": 2, "redirects": 1,
+        **params}), WIKI_PACE) or {}
+    return answer.get("query", {})
+
+
+def find_articles(wanted):
+    """{key: article title} for wanted = {key: (kind, name, [artists])}.
+
+    The short description must say so: "1993 single by Nirvana"."""
+    asked = {}
+    for key, (kind, name, artists) in wanted.items():
+        name = re.sub(r"[#<>\[\]|{}_]", " ", name).strip()
+        if name:
+            for title in [f"{name} ({artist} {kind})" for artist in artists] + \
+                    [f"{name} ({kind})", name]:
+                asked.setdefault(title[:200], []).append(key)
+    found, titles = {}, list(asked)
+    for i in range(0, len(titles), 50):
+        result = wiki(titles="|".join(titles[i:i + 50]), prop="description")
+        pages = {}
+        for page in result.get("pages", []):
+            about = page.get("description", "")
+            if re.search(r"\b(song|single|album|ep|mixtape|soundtrack|recording)\b", about, re.I):
+                pages[page["title"]] = simplify(about)
+        moved = {step["from"]: step["to"] for name in ("normalized", "redirects")
+                 for step in result.get(name, [])}
+        for title in titles[i:i + 50]:
+            page = moved.get(title, title)
+            page = moved.get(page, page)
+            for key in asked[title]:
+                kind, _, artists = wanted[key]
+                right = {"song": "song|single|recording"}.get(kind, "album|ep|mixtape|soundtrack")
+                if key not in found and page in pages and \
+                        re.search(rf"\b({right})\b", pages[page]) and \
+                        any(re.search(rf"\bby (the )?{re.escape(simplify(artist))}\b",
+                                      pages[page]) for artist in artists if simplify(artist)):
+                    found[key] = page
+    return found
+
+
+def tell(article):
+    """[(score, sentence)] in the order of the article: what is worth reading."""
+    pages = wiki(titles=article, prop="extracts", explaintext=1).get("pages", [])
+    found, part = [], ""
+    for block in re.split(r"\n(?===+ )", (pages[0].get("extract") or "") if pages else ""):
+        heading = re.match(r"(==+) (.*?) \1\n?", block)
+        if heading:
+            block = block[heading.end():]
+            if len(heading[1]) == 2:
+                part = heading[2]
+        if not part or DULL_PART.match(part) or heading and DULL_PART.match(heading[2]):
+            continue
+        for sentence in re.split(
+                r"(?<=[.!?])(?<!\b[A-Z]\.)(?<!\b(?:Mr|Dr|St|Jr|vs|ft|No)\.)(?<!\bfeat\.)"
+                r'\s+(?=["\u201c]?[A-Z0-9])', " ".join(block.split())):
+            sentence = FILLED.sub("", sentence, count=1) if FILLED.match(sentence) else sentence
+            sentence = sentence[:1].upper() + sentence[1:]
+            if not 50 <= len(sentence) <= 220 or sentence[-1] not in ".!?" or \
+                    sentence.count('"') % 2 or sentence.count("(") != sentence.count(")") or \
+                    DULL.search(sentence) or LEANING.match(sentence) or \
+                    re.search(r"\b(I|me|my|we|us|our|you|your)\b", re.sub(r'"[^"]*"', "", sentence)):
+                continue
+            words = {word.group().lower() for word in TELLING.finditer(sentence)}
+            score = len(words) - bool(re.match(r"the (song|track|album|band)\b", sentence, re.I))
+            score += 1.5 * len({word.group().lower() for word in SURPRISING.finditer(sentence)})
+            score -= 1.5 * len(DRY.findall(sentence))
+            if score >= 2:
+                found.append((score, sentence))
+    return found
+
+
+def album_stories(songs, originals):
+    """([stories] per song, [articles used]). `originals`: {song index: first artist}."""
+    first = songs[0]
+    main = lambda name: re.split(r"\s+(?:feat\.?|ft\.?|featuring)\s+", name, flags=re.I)[0]
+    band = main(first.album_artist or first.artist)
+    wanted = {"album": ("album", album_title(first.album), [band])}
+    for i, song in enumerate(songs):
+        wanted[i] = ("song", studio_title(clean_title(song.title)), list(dict.fromkeys(
+            filter(None, [main(song.artist), band, originals.get(i)]))))
+    articles = find_articles(wanted)
+    chosen = [[] for _ in songs]
+    for i, song in enumerate(songs):
+        if i in articles:
+            told = list(enumerate(tell(articles[i])))
+            best = sorted(told, key=lambda item: -item[1][0])[:STORIES]
+            chosen[i] = [sentence for _, (_, sentence) in sorted(best)]
+    if "album" in articles:
+        names = [simplify(wanted[i][1]) for i in range(len(songs))]
+        general = []
+        for score, sentence in tell(articles["album"]):
+            quoted = [simplify(q) for q in re.findall(r'["\u201c]([^"\u201d]+)["\u201d]', sentence)]
+            about = [i for i, name in enumerate(names) if name and name in quoted]
+            for i in about:
+                if len(chosen[i]) < STORIES and sentence not in chosen[i]:
+                    chosen[i].append(sentence)
+            if not about:
+                general.append((score, sentence))
+        # the rest is about the album: spread it over the songs
+        general.sort(key=lambda item: -item[0])
+        order = sorted(range(len(songs)), key=lambda i: len(chosen[i]))
+        for n, (_, sentence) in enumerate(general[:2 * len(songs)]):
+            i = order[n % len(songs)]
+            if len(chosen[i]) < 3:
+                chosen[i].append(sentence)
+    return chosen, sorted({articles[key] for key in articles})
+
+
+def with_stories(text, entries):
+    """Credits text with "story<TAB>sentence" lines added to each song."""
+    originals, songs = {}, [song for _, _, song in entries]
+    sections = re.split(r"(?m)^(?=\[\d+\|)", text)
+    if len(sections) != len(entries) + 1:       # MusicBrainz does not have it
+        sections = [CREDITS_NOTE] + [
+            f"[{start}|{stem}]\n@title\t{song.title}\n@artist\t{song.artist}\n"
+            f"@album\t{song.album}\n" for start, stem, song in entries]
+    for i, section in enumerate(sections[1:]):
+        original = re.search(r"^originally by\t(.*?)(, \d{4})?$", section, re.M)
+        if original:
+            originals[i] = original[1]
+    stories, articles = album_stories(songs, originals)
+    if not any(stories):
+        return text
+    for i, told in enumerate(stories):
+        sections[i + 1] += "".join(f"story\t{sentence}\n" for sentence in told)
+    return "# stories from Wikipedia, CC BY-SA 4.0: " + " ".join(
+        "https://en.wikipedia.org/wiki/" + urllib.parse.quote(title.replace(" ", "_"))
+        for title in articles) + "\n" + "".join(sections)
+
+
 def album_credits(entries, known=()):
     """Credits text for songs of one album: entries are (start ms, stem, Song).
 
     One section per song, "[start|file name]", with "role<TAB>names" lines."""
+    return with_stories(musicbrainz_credits(entries, known), entries)
+
+
+def musicbrainz_credits(entries, known):
     songs = [song for _, _, song in entries]
     found = find_release(songs, known)
     if not found:
@@ -1285,10 +1470,11 @@ def wizard():
     albums = {path.parent for path in songs}
     new = sum(not (album / CREDITS_FILE).exists() for album in albums)
     old = sum(outdated(album) for album in albums)
-    question = ("Get album credits too (who plays, sings, wrote and produced)?" if new
-                else f"Add covers, samples and studios to the credits of {old} albums?")
+    question = ("Get album credits and stories too (who plays, who wrote it, and why)?" if new
+                else f"Add stories, covers and samples to the credits of {old} albums?")
     if (new or old) and ask_yes(
-            f"\n{question}\nAlbum and artist names are sent to musicbrainz.org."):
+            f"\n{question}\nAlbum, artist and song names are sent to musicbrainz.org and "
+            "wikipedia.org."):
         result = credits(argparse.Namespace(paths=[folder], exclude=exclude, force=False,
                                             upgrade=True, dry_run=False)) or result
     tapped = tapped_songs(songs)
@@ -1329,7 +1515,7 @@ def main():
         "credits", help="get credits (players, writers, producers) for albums")
     p.add_argument("paths", nargs="+", type=Path)
     p.add_argument("--upgrade", action="store_true",
-                   help="also add covers, samples and studios to credits that an "
+                   help="also add stories, covers and samples to credits that an "
                         "earlier version of this tool saved")
     p.add_argument("--force", action="store_true", help="redo albums that have them")
     p.add_argument("--dry-run", action="store_true", help="look up, write nothing")
