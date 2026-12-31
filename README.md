@@ -22,137 +22,143 @@ and who is playing, right on your Rockbox player. No phone, no internet.
 - **Made for albums.** A queue, a title card for each song, and even albums stored
   as one long file are shown song by song.
 
-It runs on the **Aigo Eros Q / K** with the native Rockbox port. Free and open
-source.
+Free and open source. If you like it, a star helps other Rockbox listeners find it.
 
-**Download:** [for Rockbox 4.0](https://github.com/alex-potter/rockbox-active-listening/raw/main/dist/active-listening-4.0.zip) ·
-[for development builds `7bb5714` and `8523fca210`](https://github.com/alex-potter/rockbox-active-listening/raw/main/dist/active-listening-dev-7bb5714.zip)
+**[1. Put it on your player](#1-put-it-on-your-player)** ·
+**[2. Get lyrics](#2-get-lyrics-for-your-music)** ·
+**[3. Listen](#3-listen)** ·
+[Problems?](#if-something-does-not-work)
 
-Something not working, or an idea? [Open an issue](https://github.com/alex-potter/rockbox-active-listening/issues).
-If you like it, a star helps other Rockbox listeners find it.
+## Will it run on my player?
 
-## Quick start
+| Player | Rockbox 4.0 | Development build |
+|---|---|---|
+| Aigo Eros Q / K (native port) | [download](https://github.com/alex-potter/rockbox-active-listening/raw/main/dist/active-listening-erosqnative-4.0.zip) | [download](https://github.com/alex-potter/rockbox-active-listening/raw/main/dist/active-listening-erosqnative-dev-7bb5714.zip) |
+| iPod Classic (6th, 7th gen) | [download](https://github.com/alex-potter/rockbox-active-listening/raw/main/dist/active-listening-ipod6g-4.0.zip) | [download](https://github.com/alex-potter/rockbox-active-listening/raw/main/dist/active-listening-ipod6g-dev-7bb5714.zip) |
+| iPod Video (5th, 5.5th gen) | [download](https://github.com/alex-potter/rockbox-active-listening/raw/main/dist/active-listening-ipodvideo-4.0.zip) | [download](https://github.com/alex-potter/rockbox-active-listening/raw/main/dist/active-listening-ipodvideo-dev-7bb5714.zip) |
+| iPod Photo / Color | [download](https://github.com/alex-potter/rockbox-active-listening/raw/main/dist/active-listening-ipodcolor-4.0.zip) | [download](https://github.com/alex-potter/rockbox-active-listening/raw/main/dist/active-listening-ipodcolor-dev-7bb5714.zip) |
+| iPod nano 1st gen | [download](https://github.com/alex-potter/rockbox-active-listening/raw/main/dist/active-listening-ipodnano1g-4.0.zip) | [download](https://github.com/alex-potter/rockbox-active-listening/raw/main/dist/active-listening-ipodnano1g-dev-7bb5714.zip) |
+| iPod nano 2nd gen | [download](https://github.com/alex-potter/rockbox-active-listening/raw/main/dist/active-listening-ipodnano2g-4.0.zip) | [download](https://github.com/alex-potter/rockbox-active-listening/raw/main/dist/active-listening-ipodnano2g-dev-7bb5714.zip) |
+| Sansa Fuze v1 | [download](https://github.com/alex-potter/rockbox-active-listening/raw/main/dist/active-listening-sansafuze-4.0.zip) | [download](https://github.com/alex-potter/rockbox-active-listening/raw/main/dist/active-listening-sansafuze-dev-7bb5714.zip) |
+| Sansa Fuze v2 | [download](https://github.com/alex-potter/rockbox-active-listening/raw/main/dist/active-listening-sansafuzev2-4.0.zip) | [download](https://github.com/alex-potter/rockbox-active-listening/raw/main/dist/active-listening-sansafuzev2-dev-7bb5714.zip) |
+| Sansa e200 v1 | [download](https://github.com/alex-potter/rockbox-active-listening/raw/main/dist/active-listening-sansae200-4.0.zip) | [download](https://github.com/alex-potter/rockbox-active-listening/raw/main/dist/active-listening-sansae200-dev-7bb5714.zip) |
+| Sansa e200 v2 | [download](https://github.com/alex-potter/rockbox-active-listening/raw/main/dist/active-listening-sansae200v2-4.0.zip) | [download](https://github.com/alex-potter/rockbox-active-listening/raw/main/dist/active-listening-sansae200v2-dev-7bb5714.zip) |
+| FiiO M3K (native port) | [download](https://github.com/alex-potter/rockbox-active-listening/raw/main/dist/active-listening-fiiom3k-4.0.zip) | [download](https://github.com/alex-potter/rockbox-active-listening/raw/main/dist/active-listening-fiiom3k-dev-7bb5714.zip) |
 
-1. Unzip the package for your Rockbox version onto the SD card.
-2. On the computer: `git clone` this repository, connect the player, and run
-   `cli/rblyrics`. It asks a few questions, then gets lyrics and credits.
-3. Eject the player, start an album, and open Plugins > Applications >
-   active_listening. Press Play to add it to the hold-Menu list.
-4. From then on: hold Menu in Now Playing and choose Active Listening. In there,
-   hold Play for the credits and press Menu for the queue.
+**Only the Eros Q has been tried on a real player so far.** The others were tried in
+the Rockbox simulator, or share their screen and buttons with one that was. If you
+run one of those, [tell me how it goes](https://github.com/alex-potter/rockbox-active-listening/issues),
+and keep a copy of your `.rockbox` folder.
 
-## What is in here
+The development packages are for builds `7bb5714` and `8523fca210` (December 2026).
+A plugin only loads in the version it was made for; for others,
+[build it](#building-it-yourself) or open an issue. Players without a wheel, and
+black-and-white iPods, are not supported.
 
-- `plugin/` - the Rockbox plugin, opened from Now Playing
-- `cli/rblyrics` - gets lyrics and credits for the albums in your library
-- `dist/` - ready-made packages for the player
+Something not working, or an idea? [Open an issue](https://github.com/alex-potter/rockbox-active-listening/issues)
+and say which player and which Rockbox version.
 
-## 1. Install on the player
+## 1. Put it on your player
 
-Pick the package that matches **System > Rockbox Info > Version** on the player,
-and unzip it onto the root of the SD card (it merges into `.rockbox`).
+You need a player that already runs [Rockbox](https://www.rockbox.org).
 
-| Version on the player | Package |
+1. On the player, look at **System > Rockbox Info > Version**.
+2. Download the package for your player and that version from the table above.
+3. Connect the player and unzip the package onto it, at the top level, where the
+   `.rockbox` folder is. Say yes to merging folders. (`.rockbox` may be hidden:
+   Ctrl+H on Linux, Cmd+Shift+. on a Mac, View > Hidden items on Windows.)
+4. Eject the player and start an album. Then open **Plugins > Applications >
+   active_listening**. It offers to add itself to the list in Now Playing: say yes.
+
+"Incompatible version" means that the package is for another Rockbox version.
+
+## 2. Get lyrics for your music
+
+You do this on a computer: Windows, Mac or Linux. A small script goes through your
+music and saves a lyrics file next to each song. **Your songs are not changed.**
+
+**First time only:** install Python and ffmpeg.
+
+| | Type this in a terminal |
 |---|---|
-| 4.0 | `active-listening-4.0.zip` |
-| development builds `7bb5714` and `8523fca210` | `active-listening-dev-7bb5714.zip` |
-| anything else | build one, see below |
+| Windows | `winget install Python.Python.3.13` and `winget install Gyan.FFmpeg`, then open a new terminal |
+| Mac | `brew install python ffmpeg` (needs [Homebrew](https://brew.sh)) |
+| Ubuntu, Debian | `sudo apt install python3 ffmpeg` |
 
-Copy the `.rockbox` folder to your computer first if you are also changing the
-Rockbox version, so that you can go back.
+**Then:**
 
-A plugin only loads in the version it was built from; otherwise Rockbox says it
-is incompatible. These packages are for the *native* port, not the older hosted
-one that runs on top of the stock firmware.
+1. [Download this project](https://github.com/alex-potter/rockbox-active-listening/archive/refs/heads/main.zip)
+   and unzip it.
+2. Connect your player.
+3. Open a terminal in the unzipped folder and type `python3 cli/rblyrics`
+   (on Windows: `py cli/rblyrics`).
+4. Answer the questions. It finds your player, tells you how long it will take and
+   waits for your OK. Pressing Enter picks the usual answer.
 
-Start an album, then open Plugins > Applications > active_listening once. It
-offers to add itself to the list that **holding Menu** opens in Now Playing:
-press Play for yes. (Later: *Add to Now Playing* in its menu.) That list has room
-for four entries of your choice, so if it is full the last one, normally View
-Album Art, makes way. In Rockbox 4.0 the entry is called "Open Plugin".
+It looks like this:
 
-If you would rather open the lyrics with one click of the wheel, which normally
-opens the playlist: Settings > General Settings > What's Playing Screen has the
-hotkey setting.
+```
+Where is the music?
+  1. The player: /media/you/PLAYER/Music
+  2. A library on this computer (no player needed)
+Choose [1]:
 
-## 2. Get lyrics
+Looking through your music...
+12 songs: 0 with timed lyrics, 0 untimed, 0 instrumental, 12 without
 
-Run it and follow the questions:
+This looks up 12 songs, which takes about 1 min.
+Start? [Y/n]
+  [1/12, 1 min left]         timed               In Utero/06 Dumb.flac
+  ...
+12 timed
 
-    cli/rblyrics
+Get album credits too (who plays, sings, wrote and produced)? [Y/n]
 
-It works on a connected player, or on a **music library on your computer** with
-no player around: the lyrics files sit next to the songs and come along when you
-copy albums over. It asks what to skip and tells you how long it will take
-before it starts. The same without questions:
+Done. Eject the player before you unplug it.
+```
 
-    cli/rblyrics fetch  /path/to/Music      # library folder or the SD card
-    cli/rblyrics status /path/to/Music      # coverage per album
-    cli/rblyrics copy   ~/Music /path/to/player/Music
+Allow about an hour for 4,500 songs, because the lyrics service is free and shared.
+The credits can take longer. You can stop at any time with Ctrl+C; start it again
+and it carries on.
 
-The plugin lights up each line as it is sung, with backing vocals, in brackets,
-dimmer. Where LRCLIB knows the time of every word the file has it too, for other
-players; the plugin does not use it.
-Live takes and demos without lyrics of their own get the studio song's words,
-untimed.
-
-`copy` brings lyrics and credits prepared on the computer to albums that are already on the
-player. Both need the same folder layout; better lyrics are never replaced.
-
-This writes `Song.lrc` (timed) or `Song.txt` (untimed) next to each song. Run it
-again at any time: only songs without lyrics are looked up. Lyrics come from the
-songs' own tags and from [LRCLIB](https://lrclib.net), which is sent the title,
-artist, album and length of each song. Needs Python 3.9+ and `ffprobe` (ffmpeg).
-
-Useful options: `--exclude Audiobooks` (skip folders with that name),
-`--dry-run`, `--offline` (tags only), `--upgrade` (retry songs that only have
-untimed lyrics, or were saved without word timing), `--force`.
-
-An album stored as one long file with a cue sheet gets one lyrics file, with
-each song's timed lyrics moved to its place in the album.
-
-LRCLIB is a free service with a rate limit, so requests are paced: allow about
-an hour for 4,500 songs. Answers are kept for 30 days in `~/.cache/rblyrics`, so
-an interrupted run carries on where it stopped.
-
-### Credits
-
-    cli/rblyrics credits /path/to/Music     # the guided mode offers this too
-
-Gets who plays, sings, wrote and produced each song from
-[MusicBrainz](https://musicbrainz.org), which is sent artist and album names, and
-writes an `album.credits` file into each album folder. When only the members of
-the band are known, that is what it says. MusicBrainz allows one request a
-second and is often busy: a big library can take hours, but it can be stopped
-and carried on at any time.
-
-### When you add music
-
-Run `cli/rblyrics` again. It only looks up songs and albums that have nothing yet.
+- **Added new music?** Run it again. It only looks up what is missing.
+- **Music on the computer too?** Choose your music folder instead of the player.
+  The lyrics come along when you copy albums over.
+- **On Windows or a Mac?** It is written for them too, but so far only used on Linux.
+  Please say so if you hit a snag.
+- **What is sent?** Title, artist, album and length of each song to
+  [LRCLIB](https://lrclib.net), and artist and album names to
+  [MusicBrainz](https://musicbrainz.org) if you want credits. Nothing else.
 
 ## 3. Listen
 
 ![Title card, lyrics line by line, and credits during a break](docs/screens.png)
 
-Start an album, hold Menu in Now Playing, and choose Active Listening.
+Start an album. In Now Playing, hold the button that opens the menu, and choose
+**Active Listening** ("Open Plugin" in Rockbox 4.0).
 
-| Button | Does |
-|---|---|
-| Wheel | browse the lyrics; returns to the current line after 6 seconds |
-| Play | pause; while browsing timed lyrics, jump to the selected line |
-| Prev / Next | change song, also within an album stored as one file; hold to seek |
-| Menu | the queue: scroll with the wheel, Play switches to a song |
-| Hold Play | credits: who plays, sings, wrote and produced |
-| Hold Menu | save this moment (song, time, line) to `/listening-moments.txt` |
-| Menu, twice | text size, lyrics timing, background, keep screen on |
-| Back | back to Now Playing |
+| | Eros Q / K | iPod | Sansa Fuze, e200 | FiiO M3K |
+|---|---|---|---|---|
+| Open it from Now Playing | hold Menu | hold Select | hold Select | hold Select |
+| Browse the lyrics | wheel | wheel | wheel | wheel |
+| Jump to the selected line | Play | Select | Select | Select |
+| Pause | Play | Play | Up | Play |
+| Queue; choose a song | Menu; Play | Select; Select | Select; Select | Select; Select |
+| Credits | hold Play | hold Play | hold Up | hold Play |
+| Save this moment | hold Menu | hold Select | hold Select | hold Select |
+| Settings | Menu, twice | hold Menu | hold Down | hold Back |
+| Volume | volume buttons | settings > Volume, then wheel | settings > Volume, then wheel | volume buttons |
+| Back | Back | Menu | Down | Back |
+
+Previous and Next change the song; hold them to seek. Moments (song, time, line)
+are saved in `listening-moments.txt` on the player.
 
 The colours and font follow the current theme. *Background* switches to colours
 from the album cover, *Text Size* to larger or smaller lettering.
 
 Credits also appear on the title card, and fill the screen during instrumental
-breaks until the singing is about to resume. An
-album stored as one file is shown song by song once it has credits.
+breaks until the singing is about to resume. An album stored as one file is shown
+song by song once it has credits.
 
 *Lyrics Timing* fixes a song whose lyrics run early or late, and saves the
 correction in its `.lrc` file. *Keep Screen On* is on by default; turn it off to
@@ -160,25 +166,53 @@ save battery. Chinese, Japanese and Korean lyrics need the Rockbox font package.
 
 ## If something does not work
 
-- **It is not in the hold-Menu list**: open the plugin once from Plugins >
-  Applications and say yes, or use *Add to Now Playing* in its menu. Rockbox
-  saves settings after up to 30 seconds, or when it is switched off normally.
-- **"Start an album first"**: the plugin follows what is playing, so start
-  something before opening it.
+- **The script does not find the player**: open the player in your file manager
+  first. Or choose the folder yourself: type its path at the first question.
+- **"ffprobe is missing"**: install ffmpeg, see step 2, and open a new terminal.
 - **"No lyrics for this song"**: LRCLIB has none, or the song's title and artist
-  tags do not match. `cli/rblyrics status` shows what each album has.
+  tags do not match. `python3 cli/rblyrics status FOLDER` shows what each album has.
+- **Lyrics early or late**: *Lyrics Timing* in the settings.
+- **Active Listening is not in the list in Now Playing**: open it once from
+  Plugins > Applications and say yes, or use *Add to Now Playing* in its settings.
+  The list has room for four entries of your choice; if it is full, the last one
+  makes way. Rockbox saves settings after up to 30 seconds.
+- **"Start an album first"**: it follows what is playing, so start something first.
 - **Artist or album still wrong after fixing tags**: Settings > General Settings >
   Database > Update Now.
-- **Lyrics early or late**: press Menu twice > *Lyrics Timing*.
 
-## Building for another version
+## More about the script
+
+    python3 cli/rblyrics fetch   FOLDER            # lyrics, without questions
+    python3 cli/rblyrics credits FOLDER            # who plays, sings, wrote, produced
+    python3 cli/rblyrics status  FOLDER            # what each album has
+    python3 cli/rblyrics copy    LIBRARY PLAYER    # bring lyrics to albums already there
+
+- `fetch` writes `Song.lrc` (timed) or `Song.txt` (untimed). Lyrics in the song's own
+  tags are used too. Options: `--exclude Audiobooks` (skip folders with that name),
+  `--dry-run`, `--offline` (tags only), `--upgrade` (try again for timed lyrics),
+  `--force`.
+- `credits` writes an `album.credits` file into each album folder. When only the
+  members of the band are known, that is what it says.
+- `copy` needs the same folder layout in both places, and never replaces better lyrics.
+- An album stored as one long file with a cue sheet gets one lyrics file, with each
+  song's lyrics at its place in the album.
+- Live takes and demos without lyrics of their own get the studio song's, untimed.
+- Answers are kept for 30 days in `~/.cache/rblyrics`.
+
+## Building it yourself
+
+For another Rockbox version, or to work on it:
 
     git clone https://github.com/Rockbox/rockbox.git
     cd rockbox && git checkout VERSION && cd ..
-    rockbox/tools/rockboxdev.sh --target=i     # once: the MIPS compiler
-    scripts/package.sh rockbox VERSION         # -> dist/active-listening-VERSION.zip
+    rockbox/tools/rockboxdev.sh --target=a     # once: the compiler (Eros Q, M3K: --target=i)
+    scripts/package.sh rockbox VERSION PLAYER  # PLAYER as in tools/configure, e.g. ipod6g
 
-Tests for the command line tool: `python3 -m unittest discover tests`
+The plugin is `plugin/active_listening.c`. Tests for the script:
+`python3 -m unittest discover tests`
+
+The plugin and the script were written with AI (Claude), directed and tested by a
+human who wanted to listen to albums.
 
 ## Licences
 
