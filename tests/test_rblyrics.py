@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.machinery import SourceFileLoader
@@ -279,7 +280,15 @@ class FakeLrclib(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    at_once, most_at_once, count = 0, 0, threading.Lock()
+
     def do_GET(self):
+        with self.count:
+            FakeLrclib.at_once += 1
+            FakeLrclib.most_at_once = max(self.at_once, self.most_at_once)
+        time.sleep(0.02)
+        with self.count:
+            FakeLrclib.at_once -= 1
         url = urlparse(self.path)
         title = parse_qs(url.query)["track_name"][0]
         self.hits.append((url.path, title, self.headers["User-Agent"]))
@@ -367,6 +376,7 @@ class CommandLine(unittest.TestCase):
         self.assertIn("1 not found", result.stdout)
         self.assertIn("1 no title/artist tag", result.stdout)
         self.assertEqual({h[2] for h in FakeLrclib.hits}, {rb.USER_AGENT})
+        self.assertEqual(FakeLrclib.most_at_once, 1)
 
         # a second run only retries what is missing
         FakeLrclib.hits.clear()

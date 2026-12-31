@@ -426,6 +426,7 @@ class Pace:
 
     def __init__(self, gap):
         self.gap, self.next, self.lock = gap, 0.0, threading.Lock()
+        self.turn = threading.Lock()    # one request at a time, however many songs
 
     def wait(self):
         with self.lock:
@@ -475,7 +476,7 @@ def ask(url, pace):
         pace.wait()
         wait = min(2 ** attempt, 20)
         try:
-            with urllib.request.urlopen(request, timeout=30) as response:
+            with pace.turn, urllib.request.urlopen(request, timeout=30) as response:
                 return json.load(response)
         except urllib.error.HTTPError as error:
             if error.code == 404:
@@ -1318,7 +1319,8 @@ def main():
                    help="only use lyrics embedded in the songs")
     p.add_argument("--dry-run", action="store_true", help="look up, write nothing")
     p.add_argument("-j", "--jobs", type=int, default=4, choices=range(1, 9),
-                   metavar="1-8", help="songs to look up at once (default 4)")
+                   metavar="1-8", help="songs to read at once (default 4); requests "
+                   "still go out one by one")
     p.add_argument("--exclude", action="append", default=[], metavar="FOLDER",
                    help="skip folders with this name, e.g. Audiobooks (repeatable)")
     p.set_defaults(run=fetch)

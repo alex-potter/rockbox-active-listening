@@ -253,6 +253,15 @@ The plugin is `plugin/active_listening.c`. Tests for the script:
 The plugin and the script were written with AI (Claude), directed and tested by a
 human who wanted to listen to albums.
 
+## Thanks
+
+- **Lrcplayer** by Teruaki Kawashima has shown synced lyrics on Rockbox since
+  2008-2009. It comes with Rockbox, runs on far more players, and can do things this
+  plugin does not, such as lyrics from MP3 tags and word by word. The `.lrc` files that
+  the script saves work in it too (set its Encoding to UTF-8 for accents).
+- **LRCLIB** and **MusicBrainz**, and everybody who contributes to them.
+- The **Rockbox** developers, and the makers of its themes.
+
 ## Licences
 
 The plugin is GPL v2 or later, like Rockbox (see `LICENSE`). The `*-ActiveListening.fnt`
