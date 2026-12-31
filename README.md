@@ -10,8 +10,8 @@ and who is playing, right on your Rockbox player. No phone, no internet.
 - **Lyrics, line by line.** They scroll with the music. Turn the wheel to browse,
   press Play to jump to a line.
 - **Meet the band in the breaks.** When the singing stops, the credits take over:
-  who is on guitar, who wrote it, who produced it. The lyrics are back before the
-  next line.
+  who is on guitar, who wrote it, where it was recorded, what it samples, whose song
+  it was first. The lyrics are back before the next line.
 - **Looks like your theme.** It picks up the colours and font of the theme you
   already use, light or dark. Or take the colours from the album cover.
 - **Your whole library in one go.** One command gets lyrics and credits from
@@ -121,7 +121,8 @@ Allow about an hour for 4,500 songs, because the lyrics service is free and shar
 The credits can take longer. You can stop at any time with Ctrl+C; start it again
 and it carries on.
 
-- **Added new music?** Run it again. It only looks up what is missing.
+- **Added new music?** Run it again. It only looks up what is missing, and offers to
+  add new kinds of credits to albums you did before.
 - **Music on the computer too?** Choose your music folder instead of the player.
   The lyrics come along when you copy albums over.
 - **On Windows or a Mac?** It is written for them too, but so far only used on Linux.
@@ -183,7 +184,7 @@ save battery. Chinese, Japanese and Korean lyrics need the Rockbox font package.
 ## More about the script
 
     python3 cli/rblyrics fetch   FOLDER            # lyrics, without questions
-    python3 cli/rblyrics credits FOLDER            # who plays, sings, wrote, produced
+    python3 cli/rblyrics credits FOLDER            # who plays, sings, wrote, produced...
     python3 cli/rblyrics status  FOLDER            # what each album has
     python3 cli/rblyrics copy    LIBRARY PLAYER    # bring lyrics to albums already there
 
@@ -191,8 +192,14 @@ save battery. Chinese, Japanese and Korean lyrics need the Rockbox font package.
   tags are used too. Options: `--exclude Audiobooks` (skip folders with that name),
   `--dry-run`, `--offline` (tags only), `--upgrade` (try again for timed lyrics),
   `--force`.
-- `credits` writes an `album.credits` file into each album folder. When only the
-  members of the band are known, that is what it says.
+- `credits` writes an `album.credits` file into each album folder: players, writers,
+  producers, studios, samples, and the original artist of a cover. When only the
+  members of the band are known, that is what it says. `--upgrade` adds what is new to
+  files from an earlier version.
+- The credits are as good as [MusicBrainz](https://musicbrainz.org), which anyone can
+  edit. Something wrong or missing? Fix it there, and everybody has it. For covers it
+  leaves the original artist out when that is not clear, but old folk and blues songs
+  can still be wrong.
 - `copy` needs the same folder layout in both places, and never replaces better lyrics.
 - An album stored as one long file with a cue sheet gets one lyrics file, with each
   song's lyrics at its place in the album.

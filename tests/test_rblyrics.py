@@ -1,4 +1,5 @@
 """Run with: python3 -m unittest discover tests   (needs ffmpeg)"""
+import argparse
 import json
 import os
 import subprocess
@@ -10,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
+from unittest import mock
 from urllib.parse import parse_qs, urlparse
 
 SCRIPT = Path(__file__).parent.parent / "cli" / "rblyrics"
@@ -147,6 +149,83 @@ class Credits(unittest.TestCase):
         self.assertEqual(lines, [("lead vocals, guitar", "B"), ("drums", "A"),
                                  ("written by", "A"), ("produced by", "P")])
         self.assertEqual(players, 2)
+
+    def recording(self, title, artist, **more):
+        return {"title": title, "artist-credit": [{"name": artist}], **more}
+
+    def test_samples_and_studios(self):
+        other = self.recording("Loop", "Someone")
+        sample = lambda direction: {"type": "samples material", "recording": other,
+                                    "direction": direction}
+        at = lambda name, area: {"type": "recorded at",
+                                 "place": {"name": name, "area": {"name": area}}}
+        lines = lambda *relations: rb.credit_lines(relations)[0]
+        self.assertEqual(lines(sample("forward"), at("The Manor", "Oxfordshire")),
+                         [("samples", "Loop by Someone"),
+                          ("recorded at", "The Manor, Oxfordshire")])
+        self.assertEqual(lines(sample("backward")), [])     # sampled by the other
+        self.assertEqual(lines(at("A", "X"), at("B", "Y"), at("A", "X")),
+                         [("recorded at", "A, B")])
+
+    def originals(self, *performances):
+        relations = [{"type": "performance", "begin": begin, "attributes": attributes,
+                      "recording": self.recording("Song", artist)}
+                     for artist, begin, attributes in performances]
+        with mock.patch.object(rb, "mb_get", return_value={"relations": relations}):
+            return rb.original_artist("id", "Nirvana", "1993")
+
+    def test_original_artist(self):
+        bowie = ("Bowie", "1970-04-17", [])
+        self.assertEqual(self.originals(("Nirvana", "1960", ["cover", "live"]), bowie,
+                                        ("Bowie", "1979", ["live"])), ("Bowie", "1970"))
+        self.assertEqual(self.originals(("Bowie", None, [])), ("Bowie", ""))
+        self.assertEqual(self.originals(("Nirvana", "1987", []), ("Bowie", "1990", ["live"])),
+                         ("Bowie", ""))
+        self.assertEqual(self.originals(("Buggles", None, []), ("The Buggles", None, []),
+                                        ("Asia", None, [])), ("Buggles", ""))
+        self.assertEqual(self.originals(*[("Holly", "1957", [])] * 3,
+                                        *[("Stones", "1964", [])] * 9), ("Holly", "1957"))
+        # not clear who was first
+        self.assertIsNone(self.originals(bowie, ("Other", None, [])))
+        self.assertIsNone(self.originals(bowie, ("Bowie", None, []), ("Old", "1930", [])))
+        self.assertIsNone(self.originals(("Nirvana", "1993", ["cover"])))
+
+    def test_original_artist_must_be_older(self):
+        relation = {"type": "performance", "attributes": [], "recording": {
+            "artist-credit": [{"name": "Young", "artist": {"id": "y"}}]}}
+        answers = {"work/w": {"relations": [relation]},
+                   "artist/y": {"life-span": {"begin": "1986"}}}
+        with mock.patch.object(rb, "mb_get", side_effect=lambda what, **_: answers[what]):
+            self.assertIsNone(rb.original_artist("w", "Old", "1967"))
+            self.assertEqual(rb.original_artist("w", "Old", "1999"), ("Young", ""))
+
+    def test_upgrade_uses_the_known_release(self):
+        track = {"title": "Song", "length": 2000, "recording": self.recording(
+            "Song", "Band", relations=[
+                {"type": "instrument", "artist": {"name": "A"}, "attributes": ["guitar"]},
+                {"type": "performance", "attributes": ["cover"],
+                 "work": {"id": "w", "relations": [
+                     {"type": "writer", "artist": {"name": "B"}}]}}]),
+            "artist-credit": [{"name": "Band"}]}
+        answers = {"release/known": {"id": "known", "media": [{"tracks": [track]}]},
+                   "work/w": {"relations": [{"type": "performance", "begin": "1970",
+                              "attributes": [],
+                              "recording": self.recording("Song", "First")}]}}
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.object(rb, "mb_get", side_effect=lambda what, **_: answers[what]), \
+                mock.patch.object(rb, "read_song", side_effect=lambda path: song(
+                    path=path, title="Song", artist="Band", album="Album", duration=2)):
+            Path(folder, "Song.flac").touch()
+            sheet = Path(folder, rb.CREDITS_FILE)
+            sheet.write_text("# from https://musicbrainz.org/release/known\n[0|Song]\n")
+            args = argparse.Namespace(paths=[Path(folder)], exclude=[], force=False,
+                                      upgrade=True, dry_run=False)
+            self.assertTrue(rb.outdated(Path(folder)))
+            with mock.patch("builtins.print"):
+                self.assertEqual(rb.credits(args), 0)
+            self.assertIn("guitar\tA\nwritten by\tB\noriginally by\tFirst, 1970\n",
+                          sheet.read_text())
+            self.assertFalse(rb.outdated(Path(folder)))
 
     def test_album_title(self):
         for raw, want in {"Yanqui U.X.O. [PCD-5680]": "Yanqui U.X.O.",

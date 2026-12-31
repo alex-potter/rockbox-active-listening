@@ -651,6 +651,7 @@ def status(args):
 MB_API = os.environ.get("RBLYRICS_MB_API", "https://musicbrainz.org/ws/2")
 MB_PACE = Pace(float(os.environ.get("RBLYRICS_GAP", "1.1")))    # their limit is 1/s
 CREDITS_FILE = "album.credits"
+CREDITS_NOTE = "# with covers, samples and studios\n"      # older files lack it
 WORK_ROLES = {"composer", "lyricist", "writer"}
 STAFF_ROLES = {"producer": "produced by", "mix": "mixed by",
                "recording": "recorded by", "engineer": "engineer",
@@ -676,9 +677,16 @@ def album_title(title):
 
 def credit_lines(relations):
     """[(role, names)]: performers first, then writers, then the studio."""
-    people, writers, staff = {}, [], {}
+    people, writers, staff, samples, places = {}, [], {}, [], {}
     for relation in relations:
         kind = relation.get("type")
+        if kind == "samples material" and relation.get("direction") == "forward" \
+                and "recording" in relation:
+            samples.append(f"{relation['recording']['title']} by "
+                           f"{credited(relation['recording'])}")
+        elif kind == "recorded at" and "place" in relation:
+            place = relation["place"]
+            places[place["name"]] = (place.get("area") or {}).get("name", "")
         for part in (relation.get("work") or {}).get("relations", []):
             if part.get("type") in WORK_ROLES and "artist" in part:
                 writers.append(part["artist"]["name"])
@@ -702,9 +710,74 @@ def credit_lines(relations):
     performers = len(lines)
     if writers:
         lines.append(("written by", unique(writers)))
+    lines += [("samples", sample) for sample in list(dict.fromkeys(samples))[:4]]
     lines += [(role, unique(staff[role])) for role in STAFF_ROLES.values()
               if role in staff]
+    if len(places) == 1:
+        (place, area), = places.items()
+        lines.append(("recorded at", place if not area or area in place
+                      else f"{place}, {area}"))
+    elif places:
+        lines.append(("recorded at", ", ".join(list(places)[:3])))
     return lines, performers
+
+
+def credited(recording):
+    """"Kendrick Lamar feat. Drake", as on the sleeve."""
+    return "".join(part["name"] + part.get("joinphrase", "")
+                   for part in recording.get("artist-credit", [])) or "unknown"
+
+
+def cover_lines(track, year):
+    """[("originally by", "David Bowie, 1970")] if the recording is a cover.
+
+    `year` is when the cover came out, if known."""
+    lines = []
+    for relation in track["recording"].get("relations", []):
+        if relation.get("type") == "performance" and "work" in relation and \
+                "cover" in relation.get("attributes", []):
+            original = original_artist(relation["work"]["id"], credited(track), year)
+            if original:
+                lines.append(("originally by", ", ".join(filter(None, original))))
+    return list(dict.fromkeys(lines))[:2]
+
+
+def original_artist(work_id, cover_artist, year):
+    """(artist, year or "") of a song's first recording. None if there is doubt:
+    old standards have many recordings that nobody marked as covers."""
+    work = mb_get(f"work/{work_id}", inc="recording-rels+artist-credits") or {}
+    who = lambda artist: re.sub(r"^the\s+", "", artist.lower())
+    originals, live, ids = [], set(), {}
+    for relation in work.get("relations", []):
+        if relation.get("type") != "performance" or "recording" not in relation or \
+                "cover" in relation.get("attributes", []):
+            continue
+        begin, artist = relation.get("begin") or "", credited(relation["recording"])
+        # not all of the covering artist's own recordings are marked as covers
+        if who(cover_artist) in who(artist) or who(artist) in who(cover_artist):
+            continue
+        originals.append((begin, artist))
+        ids[who(artist)] = relation["recording"]["artist-credit"][0].get("artist", {}).get("id")
+        if "live" in relation["attributes"]:
+            live.add((begin, who(artist)))
+    count = Counter(who(artist) for _, artist in originals)
+    if not count:
+        return None
+    # recordings of one song by one artist: the name as it is mostly written
+    name = lambda key: Counter(
+        artist for _, artist in originals if who(artist) == key).most_common(1)[0][0]
+    ranking = count.most_common(2)
+    clear = len(ranking) == 1 or ranking[0][1] > ranking[1][1]
+    dated = [(begin, who(artist)) for begin, artist in originals if begin]
+    begin, first = min(dated) if dated else ("", ranking[0][0])
+    if not (clear and first == ranking[0][0] or
+            count[first] >= 3 and "" < begin < "1970"):
+        return None
+    if year and ids[first]:     # born or formed after the cover: not the original
+        artist = mb_get(f"artist/{ids[first]}") or {}
+        if ((artist.get("life-span") or {}).get("begin") or "")[:4] >= year:
+            return None
+    return name(first), "" if (begin, first) in live else begin[:4]
 
 
 def line_up(artist_id, year):
@@ -785,8 +858,22 @@ def album_groups(artist_id):
     return groups
 
 
-def find_release(songs):
-    """(release, {song index: track}) from MusicBrainz, or None."""
+def get_release(release_id):
+    return mb_get(f"release/{release_id}", inc="+".join((
+        "recordings", "artist-credits", "labels", "release-groups", "artist-rels",
+        "place-rels", "recording-rels", "recording-level-rels", "work-rels",
+        "work-level-rels")))
+
+
+def find_release(songs, known=()):
+    """(release, {song index: track}) from MusicBrainz, or None.
+
+    `known` are ids found by an earlier run, which save the search."""
+    for release_id in known:
+        release = get_release(release_id)
+        matched = match_release(songs, release) if release else {}
+        if matched and len(matched) * 2 >= len(songs):
+            return release, matched
     album = album_title(Counter(s.album for s in songs).most_common(1)[0][0])
     artist = Counter(s.album_artist or s.artist for s in songs).most_common(1)[0][0]
     if not album or not artist:
@@ -802,9 +889,7 @@ def find_release(songs):
         len(release.get("media", []))))
     best, best_score = None, (0, 0)
     for candidate in candidates[:3]:
-        release = mb_get(f"release/{candidate['id']}", inc="+".join((
-            "recordings", "artist-credits", "labels", "release-groups", "artist-rels",
-            "recording-level-rels", "work-rels", "work-level-rels")))
+        release = get_release(candidate["id"])
         if not release:
             continue
         matched = match_release(songs, release)
@@ -819,12 +904,12 @@ def find_release(songs):
     return best
 
 
-def album_credits(entries):
+def album_credits(entries, known=()):
     """Credits text for songs of one album: entries are (start ms, stem, Song).
 
     One section per song, "[start|file name]", with "role<TAB>names" lines."""
     songs = [song for _, _, song in entries]
-    found = find_release(songs)
+    found = find_release(songs, known)
     if not found:
         return ""
     release, matched = found
@@ -834,7 +919,7 @@ def album_credits(entries):
                   if info.get("label")), "")
     whole_album, album_players = credit_lines(release.get("relations", []))
     members = None
-    text = f"# from https://musicbrainz.org/release/{release['id']}\n"
+    text = f"# from https://musicbrainz.org/release/{release['id']}\n" + CREDITS_NOTE
     detail = 0
     for i, (start, stem, song) in enumerate(entries):
         lines, players = credit_lines(
@@ -847,6 +932,10 @@ def album_credits(entries):
                 members = line_up(credit[0]["artist"]["id"], year) if credit else []
             if members:
                 lines += [("", f"The band in {year}")] + members
+        if i in matched:
+            at = next((n + 1 for n, line in enumerate(lines)
+                       if line[0] == "written by"), players)
+            lines[at:at] = cover_lines(matched[i], year)
         have = {role for role, _ in lines}
         lines += [line for line in whole_album[album_players:] if line[0] not in have]
         detail += len(lines)
@@ -858,6 +947,14 @@ def album_credits(entries):
     return text if detail or year else ""
 
 
+def outdated(folder):
+    """Credits written before covers, samples and studios were looked up."""
+    try:
+        return CREDITS_NOTE not in (folder / CREDITS_FILE).read_text("utf-8", "replace")
+    except OSError:
+        return False
+
+
 def credits(args):
     folders = defaultdict(list)
     for path in find_songs(args.paths, args.exclude):
@@ -865,11 +962,16 @@ def credits(args):
     if not folders:
         sys.exit("No music files found.")
     todo = [f for f in sorted(folders)
-            if args.force or not (f / CREDITS_FILE).exists()]
+            if args.force or not (f / CREDITS_FILE).exists()
+            or args.upgrade and outdated(f)]
     print(f"{len(folders)} album folders, {len(folders) - len(todo)} already done")
     counts, began = Counter(), time.monotonic()
     for number, folder in enumerate(todo, 1):
         try:
+            known = []
+            if not args.force and (folder / CREDITS_FILE).exists():
+                known = re.findall(r"^# from \S+/release/(\S+)",
+                                   read_text(folder / CREDITS_FILE), re.M)
             albums = defaultdict(list)
             with ThreadPoolExecutor(4) as pool:
                 songs = list(pool.map(lambda path: attempt_read(path), folders[folder]))
@@ -881,7 +983,8 @@ def credits(args):
                 else:
                     albums[simplify(album_title(song.album))].append(
                         (0, song.path.stem, song))
-            text = "".join(album_credits(entries) for entries in albums.values())
+            text = "".join(album_credits(entries, known)
+                           for entries in albums.values())
             result = "found" if text else "not found"
             if text and not args.dry_run:
                 save_text(folder / CREDITS_FILE, text)
@@ -1037,25 +1140,33 @@ def wizard():
     upgrade = have["plain"] > 0 and ask_yes(
         "Also look for timed lyrics for the untimed ones?")
     todo = have[None] + (have["plain"] if upgrade else 0)
+    result = 0
     if not todo:
         print("Every song has been done.")
-        finish(folder, on_player)
-        return 0
+    else:
+        print(f"\nThis looks up {todo} songs, which takes about "
+              f"{duration(todo * PACE.gap)}.\n"
+              "The title, artist, album and length of each song are sent to lrclib.net.\n"
+              "A small lyrics file is saved next to each song; the songs themselves are\n"
+              "not changed. You can stop with Ctrl+C and carry on another time.")
+        if not ask_yes("Start?"):
+            return 0
+        print()
+        result = fetch(argparse.Namespace(paths=[folder], exclude=exclude, force=False,
+                                          upgrade=upgrade, offline=False, dry_run=False,
+                                          jobs=4))
+        if result == 130:       # stopped
+            return result
 
-    print(f"\nThis looks up {todo} songs, which takes about {duration(todo * PACE.gap)}.\n"
-          "The title, artist, album and length of each song are sent to lrclib.net.\n"
-          "A small lyrics file is saved next to each song; the songs themselves are\n"
-          "not changed. You can stop with Ctrl+C and carry on another time.")
-    if not ask_yes("Start?"):
-        return 0
-    print()
-    result = fetch(argparse.Namespace(paths=[folder], exclude=exclude, force=False,
-                                      upgrade=upgrade, offline=False, dry_run=False,
-                                      jobs=4))
-    if ask_yes("\nGet album credits too (who plays, sings, wrote and produced)?\n"
-               "Album and artist names are sent to musicbrainz.org."):
-        result = credits(argparse.Namespace(paths=[folder], exclude=exclude,
-                                            force=False, dry_run=False)) or result
+    albums = {path.parent for path in songs}
+    new = sum(not (album / CREDITS_FILE).exists() for album in albums)
+    old = sum(outdated(album) for album in albums)
+    question = ("Get album credits too (who plays, sings, wrote and produced)?" if new
+                else f"Add covers, samples and studios to the credits of {old} albums?")
+    if (new or old) and ask_yes(
+            f"\n{question}\nAlbum and artist names are sent to musicbrainz.org."):
+        result = credits(argparse.Namespace(paths=[folder], exclude=exclude, force=False,
+                                            upgrade=True, dry_run=False)) or result
     if result == 0:
         finish(folder, on_player)
     return result
@@ -1087,6 +1198,9 @@ def main():
     p = commands.add_parser(
         "credits", help="get credits (players, writers, producers) for albums")
     p.add_argument("paths", nargs="+", type=Path)
+    p.add_argument("--upgrade", action="store_true",
+                   help="also add covers, samples and studios to credits that an "
+                        "earlier version of this tool saved")
     p.add_argument("--force", action="store_true", help="redo albums that have them")
     p.add_argument("--dry-run", action="store_true", help="look up, write nothing")
     p.add_argument("--exclude", action="append", default=[], metavar="FOLDER",
