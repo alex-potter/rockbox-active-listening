@@ -24,7 +24,6 @@
 
 #define MAX_RAW      (256*1024)  /* a whole album with word timing fits */
 #define MAX_TEXT     (128*1024)
-#define MAX_WORDS    12000
 #define MAX_CREDITS  48
 #define MAX_PARTS    40
 #define MAX_LINES    1600
@@ -43,7 +42,10 @@
 #define BROWSE_TICKS (6*HZ)
 #define TOAST_TICKS  (2*HZ)
 #define NOTE_MS      3500    /* how long each credit shows */
-#define NOTE_GAP_MS  7000    /* breaks long enough to show credits */
+#define BREAK_IN_MS  600     /* the credits fill the screen this long into */
+#define BREAK_OUT_MS 2000    /* a break, and make way before the singing */
+#define FADE_MS      300
+#define LINE_LEAD_MS 300     /* show a line just before it is sung */
 #define MIN_GAP_MS   4000    /* shorter instrumental gaps are not shown */
 
 /* ---- input ---------------------------------------------------------- */
@@ -93,12 +95,6 @@ struct line {
     int  text;          /* offset into text_buf */
     int  y, h;          /* position in the scrolling column */
     short row, nrows;
-    short word, nwords; /* into words[]; none if only the line is timed */
-};
-
-struct word {
-    int  start;         /* offset into text_buf */
-    long time;
 };
 
 struct row {
@@ -116,8 +112,6 @@ static struct line lines[MAX_LINES];
 static int  nlines;
 static struct row rows[MAX_ROWS];
 static int  nrows;
-static struct word words[MAX_WORDS];
-static int  nwords;
 static int  column_h;
 static enum lyric_kind kind;
 static int  offset_ms;                      /* > 0: show lyrics earlier */
@@ -237,7 +231,7 @@ static bool valid_utf8(const unsigned char *s, int len)
     return true;
 }
 
-/* Store one line of text without outer blanks, and any <mm:ss.xx> word times */
+/* Store one line of text without outer blanks and <mm:ss.xx> word times */
 static int store_text(const char *s, const char *end, bool utf8)
 {
     int start = text_used;
@@ -263,12 +257,6 @@ static int store_text(const char *s, const char *end, bool utf8)
         const char *after = *s == '<' ? parse_time(s + 1, '>', &time) : NULL;
         if (after && after <= end)
         {
-            if (nwords < MAX_WORDS)
-            {
-                words[nwords].start = out - text_buf;
-                words[nwords].time = time;
-                nwords++;
-            }
             s = after;
             continue;
         }
@@ -288,7 +276,6 @@ static bool add_line(long time, int text)
         return false;
     lines[nlines].time = time;
     lines[nlines].text = text;
-    lines[nlines].word = lines[nlines].nwords = 0;
     nlines++;
     return true;
 }
@@ -323,7 +310,7 @@ static void parse_lyrics(void)
     bool utf8, synced = false;
     int i, j, n;
 
-    nlines = text_used = nwords = 0;
+    nlines = text_used = 0;
     if (raw_len >= 3 && !rb->memcmp(p, "\xEF\xBB\xBF", 3))
         p += 3;
     utf8 = valid_utf8((const unsigned char *)p, eof - p);
@@ -350,7 +337,6 @@ static void parse_lyrics(void)
         }
         if (ntimes > 0 || !parse_header(p, end))
         {
-            int first_word = nwords;
             text = store_text(p, end, utf8);
             if (ntimes == 0)
                 add_line(-1, text);
@@ -358,12 +344,6 @@ static void parse_lyrics(void)
                 synced = true;
             for (i = 0; i < ntimes; i++)
                 add_line(times[i], text);
-            /* word times cannot apply to a line that is sung more than once */
-            if (ntimes == 1 && nlines > 0 && lines[nlines-1].text == text)
-            {
-                lines[nlines-1].word = first_word;
-                lines[nlines-1].nwords = nwords - first_word;
-            }
         }
         p = next;
     }
@@ -403,7 +383,6 @@ static void parse_lyrics(void)
             nlines++;
             lines[0].time = 0;
             lines[0].text = store_text("", "", true);
-            lines[0].word = lines[0].nwords = 0;
         }
     }
     else
@@ -727,24 +706,28 @@ static const char *credit_names(int i)
     return credits.buf + credits.line[i].names;
 }
 
-/* The n-th credit as "role: names", going round; false if there are none */
-static bool credit_note(int n, char *buf, size_t size)
+/* The n-th credit that has a role, going round; -1 if there are none */
+static int nth_credit(int n)
 {
     int i, count = 0;
     for (i = 0; i < credits.nlines; i++)
         count += credit_role(i)[0] != '\0';
     if (count == 0)
-        return false;
+        return -1;
     n %= count;
     for (i = 0; i < credits.nlines; i++)
-    {
         if (credit_role(i)[0] && n-- == 0)
-        {
-            rb->snprintf(buf, size, "%s: %s", credit_role(i), credit_names(i));
             break;
-        }
-    }
-    return true;
+    return i;
+}
+
+/* The same as "role: names"; false if there are none */
+static bool credit_note(int n, char *buf, size_t size)
+{
+    int i = nth_credit(n);
+    if (i >= 0)
+        rb->snprintf(buf, size, "%s: %s", credit_role(i), credit_names(i));
+    return i >= 0;
 }
 
 /* ======================================================================
@@ -1186,31 +1169,112 @@ static void draw_toast(void)
     draw_clipped(x + 10, y + 5, w - 20, toast, font_small, ink(0, y));
 }
 
-/* Three dots which light up one after the other until the singing resumes */
-static void draw_gap(int y, int h, int strength, int progress, int note)
+/* Three dots which light up one after the other until the singing resumes.
+ * `top` is where the viewport starts on the screen. */
+#define DOTS_W 44
+static void draw_dots(int x, int y, int top, int strength, int progress)
 {
-    char text[MAX_ROW_LEN];
-    int i, x, top, size = 8;
-    for (i = 0; i < 3; i++)
+    int i, size = 8;
+    for (i = 0; i < 3; i++, x += size + 10)
     {
         int lit = MAX(0, MIN(256, progress * 3 - i * 256));
         rb->lcd_set_foreground(blend(lit ? col_accent : col_text,
                                      strength / 5 + strength * 4 / 5 * lit / 256,
-                                     VIEW_Y + y));
-        x = i * (size + 10);
-        top = y + (h - size) / 2;
-        rb->lcd_fillrect(x + 2, top, size - 4, size);
-        rb->lcd_fillrect(x + 1, top + 1, size - 2, size - 2);
-        rb->lcd_fillrect(x, top + 2, size, size - 4);
+                                     top + y));
+        rb->lcd_fillrect(x + 2, y, size - 4, size);
+        rb->lcd_fillrect(x + 1, y + 1, size - 2, size - 2);
+        rb->lcd_fillrect(x, y + 2, size, size - 4);
     }
-    /* a long break: say who is playing */
-    if (note >= 0 && credit_note(note, text, sizeof(text)))
+}
+
+/* ---- instrumental breaks: who is playing, in place of the lyrics ------ */
+
+static long gap_end(int i)
+{
+    return i + 1 < nlines ? lines[i+1].time : track.length;
+}
+
+/* How far into a break the song is, 0..256 */
+static int gap_progress(int i, long pos)
+{
+    long at = pos + offset_ms - lines[i].time, len = gap_end(i) - lines[i].time;
+    return len <= 0 ? 0 : MAX(0, MIN(at, len)) * 256LL / len;
+}
+
+/* When the credits take over in blank line i; returns how many fit */
+static int break_notes(int i, long *from, long *until)
+{
+    /* the title card covers the start of an intro */
+    *from = lines[i].time + (i == 0 ? CARD_TICKS * 1000 / HZ : BREAK_IN_MS);
+    *until = gap_end(i) - BREAK_OUT_MS;
+    if (!is_blank(i) || *until - *from < NOTE_MS)
+        return 0;
+    return (*until - *from) / NOTE_MS;
+}
+
+/* The credit to show now, or -1 to show the lyrics. Each break carries on
+ * where the one before stopped. */
+static int break_credit(int current, long pos, int *strength)
+{
+    long from, until, at = pos + offset_ms, start, end;
+    int i, n, count, before = 0;
+
+    if (browsing || kind != LYR_SYNCED || nlines == 0)
+        return -1;
+    count = break_notes(current, &from, &until);
+    if (count == 0 || at < from || at >= until)
+        return -1;
+    n = MIN((at - from) / NOTE_MS, count - 1);
+    start = from + n * NOTE_MS;
+    end = n == count - 1 ? until : start + NOTE_MS;
+    *strength = MIN(256, MIN(at - start, end - at) * 256 / FADE_MS);
+    for (i = 0; i < current; i++)
+        before += break_notes(i, &from, &until);
+    return nth_credit(before + n);
+}
+
+static void draw_centred(int y, const char *s, int font, unsigned colour)
+{
+    int w = text_width(s, rb->strlen(s), font_for(s, rb->strlen(s), font));
+    w = MIN(w, TEXT_W);
+    draw_clipped((LCD_WIDTH - w) / 2, y, w, s, font, colour);
+}
+
+static void draw_break(int credit, int strength, int progress)
+{
+    const char *s = credit_names(credit), *p;
+    int font = font_for(s, rb->strlen(s), font_lyric);
+    int fh = rb->font_get(font)->height;
+    int sh = rb->font_get(font_small)->height;
+    int dots_y = VIEW_Y + VIEW_H - 24, max_rows, n = 0, y;
+
+    max_rows = MAX(1, (dots_y - VIEW_Y - sh - 16) / fh);
+    for (p = s; *p && n < max_rows; n++)
+        for (p += fit_text(p, TEXT_W, font); *p == ' '; p++);
+
+    y = VIEW_Y + (dots_y - VIEW_Y - sh - 6 - n * fh) / 2;
+    draw_centred(y, credit_role(credit), font_small,
+                 blend(col_accent, strength * 230 / 256, y));
+    y += sh + 6;
+    for (; n > 0; n--, y += fh)
     {
-        int fh = rb->font_get(font_small)->height;
-        draw_clipped(70, y + (h - fh) / 2, TEXT_W - 70, text, font_small,
-                     ink(strength * 170 / 256, VIEW_Y + y));
-        rb->lcd_setfont(font_active);
+        char row[MAX_ROW_LEN + 1];
+        int len = fit_text(s, TEXT_W, font);
+        if (n == 1)     /* whatever is left, cut if it is too long */
+        {
+            draw_centred(y, s, font, ink(strength, y));
+            break;
+        }
+        rb->memcpy(row, s, len);
+        s += len;
+        while (len > 0 && row[len-1] == ' ')
+            len--;
+        row[len] = '\0';
+        draw_centred(y, row, font, ink(strength, y));
+        while (*s == ' ')
+            s++;
     }
+    draw_dots((LCD_WIDTH - DOTS_W) / 2, dots_y, 0, 256, progress);
 }
 
 static int line_strength(int i, int current)
@@ -1231,29 +1295,13 @@ static int edge_fade(int strength, int y, int h)
     return strength * MAX(0, MIN(visible, h * 3 / 2)) / (h * 3 / 2);
 }
 
-/* Offset into text_buf up to where the current line has been sung */
-static int sung_up_to(int i, long pos)
-{
-    const struct line *l = &lines[i];
-    int w;
-
-    if (browsing || kind != LYR_SYNCED || l->nwords == 0)
-        return INT_MAX;
-    for (w = 0; w < l->nwords; w++)
-        if (words[l->word + w].time > pos + offset_ms)
-            return words[l->word + w].start;
-    return INT_MAX;
-}
-
-/* One row of lyrics: words still to come are dimmer, and so are backing
- * vocals, which are written in (brackets). */
-static void draw_row(const struct row *row, int y, int strength, int sung,
-                     bool *aside)
+/* One row of lyrics: backing vocals, written in (brackets), are dimmer */
+static void draw_row(const struct row *row, int y, int strength, bool *aside)
 {
     char tmp[MAX_ROW_LEN + 1];
     const char *s = text_buf + row->start;
-    int i, from = 0, x = 0, look = -1;
-    bool whole = false;
+    int i, from = 0, x = 0;
+    bool whole = false, dim = false;
 
     for (i = 0; i < row->len; i++)      /* right to left text: leave it whole */
         if ((unsigned char)s[i] >= 0xD6 && (unsigned char)s[i] <= 0xDB)
@@ -1261,34 +1309,28 @@ static void draw_row(const struct row *row, int y, int strength, int sung,
 
     for (i = 0; i <= row->len; i++)
     {
-        int next = -1;
+        bool next = dim;
         if (i < row->len && !whole)
         {
             if (s[i] == '(')
                 *aside = true;
-            next = (*aside ? 1 : 0) | (row->start + i < sung ? 2 : 0);
+            next = *aside;
             if (s[i] == ')')
                 *aside = false;
         }
-        else if (i < row->len)
-            next = 2;
-        if (next != look)
+        if (next != dim || i == row->len)
         {
             if (i > from)
             {
-                int level = strength;
-                if (!(look & 2))
-                    level = level * 120 / 256;
-                if (look & 1)
-                    level = level * 170 / 256;
                 rb->memcpy(tmp, s + from, i - from);
                 tmp[i - from] = '\0';
-                rb->lcd_set_foreground(ink(level, VIEW_Y + y));
+                rb->lcd_set_foreground(ink(dim ? strength * 170 / 256 : strength,
+                                           VIEW_Y + y));
                 rb->lcd_putsxy(x, y, (unsigned char *)tmp);
                 x += text_width(tmp, i - from, font_active);
             }
             from = i;
-            look = next;
+            dim = next;
         }
     }
 }
@@ -1322,22 +1364,16 @@ static void draw_lyrics(int current, long pos)
         if (l->nrows == 0)
         {
             if (kind == LYR_SYNCED)
-            {
-                long end = i + 1 < nlines ? lines[i+1].time : track.length;
-                long at = pos + offset_ms - l->time, len = end - l->time;
-                int progress = i != current || len <= 0 ? 0 :
-                               MAX(0, MIN(at, len)) * 256LL / len;
-                draw_gap(y, l->h, edge_fade(strength, y, l->h), progress,
-                         i == current && len >= NOTE_GAP_MS ? at / NOTE_MS : -1);
-            }
+                draw_dots(0, y + (l->h - 8) / 2, VIEW_Y,
+                          edge_fade(strength, y, l->h),
+                          i == current ? gap_progress(i, pos) : 0);
             continue;
         }
         {
-            int sung = i == current ? sung_up_to(i, pos) : INT_MAX;
             bool aside = false;
             for (r = 0; r < l->nrows; r++, y += fh)
                 draw_row(&rows[l->row + r], y, edge_fade(strength, y, fh),
-                         sung, &aside);
+                         &aside);
         }
     }
     rb->lcd_set_viewport(NULL);
@@ -1565,7 +1601,7 @@ static void seek(long ms)
 static int line_at(long ms)
 {
     int i, found = 0;
-    for (i = 0; i < nlines && lines[i].time <= ms + offset_ms; i++)
+    for (i = 0; i < nlines && lines[i].time <= ms + offset_ms + LINE_LEAD_MS; i++)
         found = i;
     return found;
 }
@@ -2076,6 +2112,7 @@ static int run(void)
     {
         struct mp3entry *id3 = rb->audio_current_track();
         int status = rb->audio_status(), action, ret, current;
+        int credit, strength = 256;
         long now = *rb->current_tick, ticks = now - last_tick, pos;
         bool playing = status & AUDIO_STATUS_PLAY, moving, card;
         unsigned state;
@@ -2134,6 +2171,8 @@ static int run(void)
         current = browsing ? browse_line : kind == LYR_SYNCED ? line_at(pos) : 0;
         card = (card_until || kind < LYR_PLAIN) && !show_credits &&
                !show_queue;
+        credit = card || show_credits || show_queue ? -1 :
+                 break_credit(current, pos, &strength);
         moving = !finished && !card && !show_credits && !show_queue &&
                  update_scroll(current, pos, ticks);
 
@@ -2144,9 +2183,8 @@ static int run(void)
                               finished << 3 | (toast[0] != 0) << 4);
         state = state * 31 + (seek_to >= 0 ? seek_to / 1000 + 1 : 0);
         if (!card && kind == LYR_SYNCED && is_blank(current))
-            state = state * 31 + pos / 100;
-        else if (!card && kind == LYR_SYNCED)
-            state = state * 31 + sung_up_to(current, pos);
+            state = state * 31 + pos / (strength < 256 ? 30 : 100);
+        state = state * 31 + credit + 1;
         state = state * 31 + (card ? card_note() : 0) + show_credits;
         state = state * 31 + (show_queue ? queue_current() * 512 + queue_at + 1 : 0);
         if (state != last_state || moving || redraw)
@@ -2169,6 +2207,11 @@ static int run(void)
                 }
                 else if (card)
                     draw_track_card();
+                else if (credit >= 0)
+                {
+                    draw_break(credit, strength, gap_progress(current, pos));
+                    draw_header(pos);
+                }
                 else
                 {
                     draw_lyrics(current, pos);
