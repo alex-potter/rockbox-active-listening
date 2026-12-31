@@ -289,6 +289,46 @@ class Stories(unittest.TestCase):
         for wrong in ("noise", "brother", "charts", "critic"):
             self.assertNotIn(wrong, everything)
 
+    def test_what_became_of_an_album(self):
+        text = ("Album is the first album by Band. It reached number one in the charts of Wales. It has sold "
+                "two million copies worldwide. He won a prize for the cover of the album. "
+                "The album won the Grand Prize of Wales in 1991.\n\n== Recording ==\nIt topped the bill.")
+        with mock.patch.object(rb, "wiki", return_value={"pages": [{"extract": text}]}):
+            self.assertEqual(rb.outcomes("Album", "Album"), [
+                "Album reached number one in the charts of Wales.",
+                "Album has sold two million copies worldwide.",
+                "Album won the Grand Prize of Wales in 1991."])
+
+    def test_album_facts(self):
+        at = "recorded at\tThe Manor, Oxfordshire\n"
+        self.assertEqual(rb.album_facts(["@date\t1973-05-25\n" + at, at, "x"]),
+                         "Recorded at The Manor, Oxfordshire. Released on 25 May 1973.")
+        self.assertEqual(rb.album_facts(["", at, "x"]), "")
+
+    def test_connections(self):
+        def sheet(folder, artist, album, *songs):
+            path = Path(folder, album)
+            path.mkdir()
+            (path / rb.CREDITS_FILE).write_text("# top\n" + "".join(
+                f"[0|{title}]\n@title\t{title}\n@artist\t{who}\n@album\t{album}\n{lines}"
+                for title, who, lines in [(t, artist, l) if isinstance(l, str) else (t, *l)
+                                          for t, l in songs]))
+            return path
+        with tempfile.TemporaryDirectory() as root:
+            one = sheet(root, "One", "First", ("A", "guitar\tAnn\nproduced by\tPat, Sam\n"
+                        "story\tOnce.\nafter\tGold.\n"), ("B", ("One feat. Zed", "samples\tC by fun.\n")),
+                        ("D", ("One", "recorded at\tRecord Plant, New York\n")))
+            two = sheet(root, "fun.", "Second", ("C", "produced by\tPat\nbass\tAnn\n"),
+                        ("E", "recorded at\tRecord Plant, Sausalito\n"))
+            self.assertEqual(rb.connect([one, two]), 5)
+            text = (one / rb.CREDITS_FILE).read_text()
+            self.assertIn("story\tOnce.\nlink\tAnn also plays on \"Second\" by fun.\n"
+                          "link\tPat also produced \"Second\" by fun.\nafter\tGold.\n", text)
+            self.assertIn("link\tYou have \"C\" by fun., which this song samples.\n", text)
+            self.assertNotIn("Record Plant too", text)      # not the same one
+            self.assertEqual(rb.connect([one, two]), 5)     # again: nothing doubled
+            self.assertEqual((one / rb.CREDITS_FILE).read_text(), text)
+
     def test_nothing_known(self):
         with mock.patch.object(rb, "wiki", return_value={}):
             self.assertEqual(rb.with_stories("", [(0, "a", song())]), "")

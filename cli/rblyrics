@@ -655,7 +655,11 @@ def status(args):
 MB_API = os.environ.get("RBLYRICS_MB_API", "https://musicbrainz.org/ws/2")
 MB_PACE = Pace(float(os.environ.get("RBLYRICS_GAP", "1.1")))    # their limit is 1/s
 CREDITS_FILE = "album.credits"
-CREDITS_NOTE = "# with covers, samples, studios and stories\n"     # older files lack it
+# Lines that do not name a musician on the song
+LINE_ROLES = {"written by", "engineer", "samples", "sampled by", "originally by", "story",
+              "link", "before", "after", "recorded at", "produced by", "recorded by",
+              "mixed by", "remixed by", "arranged by"}
+CREDITS_NOTE = "# with covers, samples, studios, stories and albums\n"     # older files lack it
 WORK_ROLES = {"composer", "lyricist", "writer"}
 STAFF_ROLES = {"producer": "produced by", "mix": "mixed by",
                "recording": "recorded by", "engineer": "engineer",
@@ -1012,11 +1016,47 @@ def find_articles(wanted):
     return found
 
 
+def article_text(article):
+    pages = wiki(titles=article, prop="extracts", explaintext=1).get("pages", [])
+    return (pages[0].get("extract") or "") if pages else ""
+
+
+def sentences(text):
+    return re.split(
+        r"(?<=[.!?])(?<!\b[A-Z]\.)(?<!\b(?:Mr|Dr|St|Jr|vs|ft|No|Pt)\.)"
+        r"(?<!\b(?:Mrs|Vol|Inc|Ltd)\.)(?<!\bfeat\.)"
+        r'\s+(?=["\u201c]?[A-Z0-9])', " ".join(text.split()))
+
+
+# What became of an album. One sentence of each kind, in this order.
+OUTCOMES = [re.compile(kind, re.I) for kind in (
+    r"\b(number one|no\. 1|topped|peaked|debuted at|reached (number|the top))\b",
+    r"\b(certified|million (copies|units)|copies (sold|worldwide)|sold (over|more than))\b",
+    r"\b(won|win|awarded|grammys?|brit awards?|mercury (music )?prize|juno|aria)\b",
+    r"\b(greatest albums|best albums|most influential|influential|regarded as|landmark|"
+    r"cult|influence on|has influenced|considered (one|a|the)|national recording registry)\b")]
+
+
+def outcomes(article, album):
+    """What happened after an album came out, from the summary of its article."""
+    summary = article_text(article).split("\n== ")[0]
+    chosen = []
+    for kind in OUTCOMES:
+        for sentence in sentences(summary):
+            sentence = re.sub(r"^(It|The (album|record))\b(?! (was|is) (recorded|produced))",
+                              lambda _: album, sentence, count=1)
+            if kind.search(sentence) and 40 <= len(sentence) <= 260 and \
+                    sentence[-1] in ".!?" and sentence not in chosen and \
+                    not re.match(r"(he|she|they|this|these|both|its|their|his|her)\b", sentence, re.I):
+                chosen.append(sentence)
+                break
+    return chosen
+
+
 def tell(article):
     """[(score, sentence)] in the order of the article: what is worth reading."""
-    pages = wiki(titles=article, prop="extracts", explaintext=1).get("pages", [])
     found, part = [], ""
-    for block in re.split(r"\n(?===+ )", (pages[0].get("extract") or "") if pages else ""):
+    for block in re.split(r"\n(?===+ )", article_text(article)):
         heading = re.match(r"(==+) (.*?) \1\n?", block)
         if heading:
             block = block[heading.end():]
@@ -1024,9 +1064,7 @@ def tell(article):
                 part = heading[2]
         if not part or DULL_PART.match(part) or heading and DULL_PART.match(heading[2]):
             continue
-        for sentence in re.split(
-                r"(?<=[.!?])(?<!\b[A-Z]\.)(?<!\b(?:Mr|Dr|St|Jr|vs|ft|No|Pt)\.)(?<!\b(?:Mrs|Vol|Inc|Ltd)\.)(?<!\bfeat\.)"
-                r'\s+(?=["\u201c]?[A-Z0-9])', " ".join(block.split())):
+        for sentence in sentences(block):
             sentence = FILLED.sub("", sentence, count=1) if FILLED.match(sentence) else sentence
             sentence = sentence[:1].upper() + sentence[1:]
             if not 50 <= len(sentence) <= 220 or sentence[-1] not in ".!?" or \
@@ -1077,7 +1115,23 @@ def album_stories(songs, originals):
             i = order[n % len(songs)]
             if len(chosen[i]) < 3:
                 chosen[i].append(sentence)
-    return chosen, sorted({articles[key] for key in articles})
+    after = outcomes(articles["album"], album_title(first.album)) if "album" in articles else []
+    return chosen, after, sorted({articles[key] for key in articles})
+
+
+def album_facts(sections):
+    """"Recorded at Sound City Studios, Van Nuys. Released on 24 September 1991.\""""
+    places = Counter(place for section in sections
+                     for place in re.findall(r"^recorded at\t(.*)$", section, re.M))
+    facts = []
+    if places and places.most_common(1)[0][1] * 2 >= len(sections):
+        facts.append(f"Recorded at {places.most_common(1)[0][0]}.")
+    date = re.search(r"^@date\t(\d{4})-(\d\d)-(\d\d)$", "".join(sections), re.M)
+    if date:
+        month = ("January February March April May June July August September October "
+                 "November December").split()[int(date[2]) - 1]
+        facts.append(f"Released on {int(date[3])} {month} {date[1]}.")
+    return " ".join(facts)
 
 
 def with_stories(text, entries):
@@ -1092,11 +1146,16 @@ def with_stories(text, entries):
         original = re.search(r"^originally by\t(.*?)(, \d{4})?$", section, re.M)
         if original:
             originals[i] = original[1]
-    stories, articles = album_stories(songs, originals)
-    if not any(stories):
-        return text
+    stories, after, articles = album_stories(songs, originals)
+    facts = album_facts(sections[1:])
+    if facts and len(entries) > 2:
+        sections[1] += f"before\t{facts}\n"
     for i, told in enumerate(stories):
         sections[i + 1] += "".join(f"story\t{sentence}\n" for sentence in told)
+    if len(entries) > 2:
+        sections[-1] += "".join(f"after\t{sentence}\n" for sentence in after)
+    if not any(stories) and not after:
+        return "".join(sections) if text else text
     return "# stories from Wikipedia, CC BY-SA 4.0: " + " ".join(
         "https://en.wikipedia.org/wiki/" + urllib.parse.quote(title.replace(" ", "_"))
         for title in articles) + "\n" + "".join(sections)
@@ -1117,6 +1176,7 @@ def musicbrainz_credits(entries, known):
     release, matched = found
     group = release.get("release-group") or {}
     year = (group.get("first-release-date") or release.get("date") or "")[:4]
+    date = group.get("first-release-date") or ""
     label = next((info["label"]["name"] for info in release.get("label-info", [])
                   if info.get("label")), "")
     whole_album, album_players = credit_lines(release.get("relations", []))
@@ -1144,9 +1204,114 @@ def musicbrainz_credits(entries, known):
         text += f"[{start}|{stem}]\n@title\t{song.title}\n"
         text += f"@artist\t{song.artist}\n@album\t{song.album}\n"
         text += f"@year\t{year}\n" if year else ""
+        text += f"@date\t{date}\n" if len(date) == 10 else ""
         text += f"@label\t{label}\n" if label else ""
         text += "".join(f"{role}\t{names}\n" for role, names in lines[:40])
     return text if detail or year else ""
+
+
+# --- connections between the albums of a library ----------------------------
+
+def main_artist(name):
+    return re.split(r"\s*(?:;|\bfeat\b|\bft\b|\bfeaturing\b|\bwith\b|/)", name, flags=re.I)[0].strip()
+
+
+def read_sections(sheet):
+    """(top, [(section text, artist, album, title)]) of a credits file."""
+    top, *sections = re.split(r"(?m)^(?=\[\d+\|)", sheet.read_text("utf-8", "replace"))
+    field = lambda text, name: (re.search(rf"^@{name}\t(.*)$", text, re.M) or [""] * 2)[1]
+    songs = [(text, main_artist(field(text, "artist")), album_title(field(text, "album")),
+              field(text, "title")) for text in sections]
+    # an album belongs to whoever is on most of it, whatever its guests are called
+    owner = {album: Counter(a for _, a, b, _ in songs if b == album).most_common(1)[0][0]
+             for _, _, album, _ in songs}
+    return top, [(text, owner[album], album, title) for text, _, album, title in songs]
+
+
+DID = {"produced by": "produced", "recorded by": "recorded", "mixed by": "mixed",
+       "remixed by": "remixed", "arranged by": "arranged"}
+
+
+def connect(folders):
+    """Add "link" lines: what an album shares with others in the library, such as
+    the producer, the studio or a musician. Needs no internet. Returns how many."""
+    files = {}
+    for folder in folders:
+        try:
+            files[folder / CREDITS_FILE] = read_sections(folder / CREDITS_FILE)
+        except OSError:
+            pass
+    shared, artists, songs = defaultdict(dict), {}, {}
+    for _, sections in files.values():
+        for text, artist, album, title in sections:
+            artists.setdefault(simplify(artist), (artist, album))
+            songs.setdefault((simplify(studio_title(title)), simplify(artist)), (title, artist))
+            for role, names in re.findall(r"^([a-z][^\t\n]*)\t(.*)$", text, re.M):
+                if role == "recorded at":
+                    keys = [("at", names)] if names.count(",") == 1 else []
+                elif role in DID:
+                    keys = [(role, name) for name in names.split(", ")]
+                elif role in LINE_ROLES or role == "member":
+                    keys = []
+                else:
+                    keys = [("plays", names)]
+                for key in keys:        # one album of each other artist is enough
+                    shared[key].setdefault(simplify(artist), (artist, album))
+
+    added = 0
+    for sheet, (top, sections) in files.items():
+        old = "".join([top] + [text for text, *_ in sections])
+        texts = [re.sub(r"^link\t.*\n", "", text, flags=re.M) for text, *_ in sections]
+        used, out = Counter(), []
+        for text, (_, artist, album, title) in zip(texts, sections):
+            here, links = simplify(artist), []
+            for role, names in re.findall(r"^([a-z][^\t\n]*)\t(.*)$", text, re.M):
+                if role in ("samples", "sampled by") and " by " in names:
+                    song, by = names.rsplit(" by ", 1)
+                    found = songs.get((simplify(studio_title(song)), simplify(main_artist(by))))
+                    if found and simplify(found[1]) != here:
+                        links.append((0, names, f"You have \"{found[0]}\" by {found[1]}, which "
+                                      + ("this song samples." if role == "samples" else
+                                         "samples this song.")))
+                elif role == "originally by":
+                    by = simplify(re.sub(r", \d{4}$", "", names))
+                    if by in artists and by != here:
+                        links.append((0, names, "You also have music by {0}: \"{1}\".".format(
+                            *artists[by])))
+                elif role == "recorded at" or role in DID or (
+                        role not in LINE_ROLES and role != "member"):
+                    for name in ([names] if role == "recorded at" else
+                                 names.split(", ") if role in DID else [names]):
+                        key = ("at" if role == "recorded at" else role if role in DID
+                               else "plays", name)
+                        others = [where for who, where in shared[key].items()
+                                  if who != here and simplify(name) != who
+                                  and simplify(where[1]) != simplify(album)]
+                        if not others or len(others) > 12:
+                            continue
+                        places = [f"\"{where[1]}\" by {where[0]}" for where in others[:2]]
+                        where = " and ".join(places)
+                        links.append((1, name, {
+                            "at": f"{where} {'was' if len(places) == 1 else 'were'} "
+                                  f"recorded at {name.split(',')[0]} too.",
+                            "plays": f"{name} also plays on {where}."}.get(
+                                key[0], f"{name} also {DID.get(key[0])} {where}.")))
+            # the least used first, so that the songs of an album differ
+            links.sort(key=lambda link: (link[0], used[link[1]]))
+            chosen = [link for link in links if used[link[1]] < 2][:2]
+            for link in chosen:
+                used[link[1]] += 1
+            lines = "".join("link\t" + re.sub(r"\.\.$", ".", link[2]) + "\n" for link in chosen)
+            added += len(chosen)
+            # after the first story, before what happened to the album
+            at = re.search(r"^story\t.*\n", text, re.M)
+            at = at.end() if at else (re.search(r"^after\t", text, re.M) or
+                                      re.search(r"\Z", text)).start()
+            out.append(text[:at] + lines + text[at:])
+        new = "".join([top] + out)
+        if new != old:
+            save_text(sheet, new)
+    return added
 
 
 def outdated(folder):
@@ -1197,6 +1362,8 @@ def credits(args):
         print(f"  [{number}/{len(todo)}, {duration(left)} left]  {result:<10} "
               f"{folder.parent.name}/{folder.name}", flush=True)
     print(", ".join(f"{n} {what}" for what, n in counts.items()))
+    if not args.dry_run and len(folders) > 1:
+        print(f"{connect(folders)} connections between your albums")
     return 1 if counts["failed"] else 0
 
 

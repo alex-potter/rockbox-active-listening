@@ -158,6 +158,8 @@ static const struct button_mapping *al_context(int context)
 static int  cfg_size = 0;                   /* 0: the theme's own font */
 static bool cfg_tint = false;               /* false: the theme's colours */
 static bool cfg_light = true;
+enum { BREAKS_ALL, BREAKS_CREDITS, BREAKS_NONE };
+static int  cfg_show = BREAKS_ALL;            /* during instrumental breaks */
 static bool cfg_asked = false;              /* offered to add a menu entry */
 
 static const int lyric_px[] = { 0, 18, 23, 29 };
@@ -167,6 +169,7 @@ static struct configdata config[] = {
     { TYPE_BOOL, 0, 1, { .bool_p = &cfg_tint },  "album background", NULL },
     { TYPE_BOOL, 0, 1, { .bool_p = &cfg_light }, "keep screen on", NULL },
     { TYPE_BOOL, 0, 1, { .bool_p = &cfg_asked }, "menu entry offered", NULL },
+    { TYPE_INT,  0, 2, { .int_p = &cfg_show },   "show in breaks", NULL },
 };
 
 /* ---- lyrics --------------------------------------------------------- */
@@ -232,6 +235,7 @@ static bool show_queue;         /* the list of songs is open */
 static int  queue_at;           /* selected song, counted from 0 */
 static bool queue_loading;      /* some titles still have to be read */
 static bool finished;           /* playback ran out while we were watching */
+static long finished_since;     /* tick */
 static long card_since;         /* tick the song started at */
 static long card_until;         /* tick; 0 = no title card */
 static bool browsing;
@@ -811,15 +815,44 @@ static const char *credit_names(int i)
     return credits.buf + credits.line[i].names;
 }
 
-/* Sentences from Wikipedia, which rblyrics adds as "story<TAB>text" */
+/* Besides credits there are sentences to read, which rblyrics adds as
+ * "story<TAB>text" and so on. NULL if line i is a plain credit. */
+static const char *story_label(int i)
+{
+    static const char * const kinds[][2] = {
+        { "story",  "from Wikipedia" },
+        { "link",   "in your library" },
+        { "before", "about the album" },
+        { "after",  LCD_WIDTH >= 220 ? "what happened next (Wikipedia)" :
+                                       "next (Wikipedia)" },
+    };
+    unsigned k;
+    for (k = 0; k < ARRAYLEN(kinds); k++)
+        if (!rb->strcmp(credit_role(i), kinds[k][0]))
+            return kinds[k][1];
+    return NULL;
+}
+
 static bool is_story(int i)
 {
-    return !rb->strcmp(credit_role(i), "story");
+    return story_label(i) != NULL;
+}
+
+/* The n-th line about what became of the album; -1 if there are not that many */
+static int nth_after(int n)
+{
+    int i;
+    for (i = 0; i < credits.nlines; i++)
+        if (!rb->strcmp(credit_role(i), "after") && n-- == 0)
+            return i;
+    return -1;
 }
 
 static int count_credits(bool stories)
 {
     int i, count = 0;
+    if (cfg_show == BREAKS_NONE || (stories && cfg_show == BREAKS_CREDITS))
+        return 0;
     for (i = 0; i < credits.nlines; i++)
         count += credit_role(i)[0] && is_story(i) == stories;
     return count;
@@ -829,6 +862,8 @@ static int count_credits(bool stories)
 static int nth_of(int n, bool stories)
 {
     int i;
+    if (n >= count_credits(stories))
+        return -1;
     for (i = 0; i < credits.nlines; i++)
         if (credit_role(i)[0] && is_story(i) == stories && n-- == 0)
             return i;
@@ -1397,7 +1432,7 @@ static int break_credit(int current, long pos, int *strength)
     long from, until, at = pos + offset_ms, start = 0, end = 0;
     int i, note;
 
-    if (browsing || kind != LYR_SYNCED || nlines == 0 ||
+    if (browsing || kind != LYR_SYNCED || nlines == 0 || cfg_show == BREAKS_NONE ||
         !break_window(current, &from, &until) || at < from || at >= until)
         return SHOW_LYRICS;
     if (count_credits(false) + count_credits(true) == 0)
@@ -1474,7 +1509,7 @@ static void draw_cover(int strength, int dots_y)
 
 static void draw_break(int credit, int strength, int progress)
 {
-    const char *role = credit >= 0 && is_story(credit) ? "from Wikipedia" :
+    const char *role = credit >= 0 && is_story(credit) ? story_label(credit) :
                        credit >= 0 ? credit_role(credit) :
                        track.album[0] ? "from the album" : "by";
     const char *s = credit >= 0 ? credit_names(credit) :
@@ -1733,7 +1768,7 @@ static void draw_credits(void)
         const char *role = credit_role(i);
         if (role[0])
         {
-            draw_clipped(MARGIN, y, TEXT_W, is_story(i) ? "from Wikipedia" : role,
+            draw_clipped(MARGIN, y, TEXT_W, is_story(i) ? story_label(i) : role,
                          font_small, blend(col_accent, 230, VIEW_Y + y));
             y = draw_wrapped(MARGIN, y + sh, TEXT_W, is_story(i) ? 16 : 6, credit_names(i),
                              font_lyric, ink(240, VIEW_Y + y)) + 8;
@@ -1766,6 +1801,29 @@ static void open_credits(void)
     credits_scroll = 0;
 }
 
+/* After the last song: the card, then what became of the album, and again */
+static int finished_note(void)
+{
+    long at = (*rb->current_tick - finished_since) * 1000 / HZ, total = LISTEN_CARD_MS;
+    int i, note;
+
+    if (cfg_show != BREAKS_ALL)
+        return -1;
+    for (i = 0; (note = nth_after(i)) >= 0; i++)
+        total += note_time(note);
+    at = at % total - LISTEN_CARD_MS;
+    for (i = 0; at >= 0 && (note = nth_after(i)) >= 0; i++)
+    {
+        if (at < note_time(note))
+        {
+            note_part = at * 256 / note_time(note);
+            return note;
+        }
+        at -= note_time(note);
+    }
+    return -1;
+}
+
 static void draw_finished(void)
 {
     char time[40], note[64];
@@ -1777,6 +1835,11 @@ static void draw_finished(void)
                      min, min == 1 ? "" : "s");
     rb->snprintf(note, sizeof(note), "%d moment%s saved",
                  moments, moments == 1 ? "" : "s");
+    if (finished_note() >= 0)
+    {
+        draw_break(finished_note(), 256, -1);
+        return;
+    }
     draw_card("That was", track.album[0] ? track.album : track.title,
               track.artist, time, "", moments ? note : NULL);
 }
@@ -2334,12 +2397,15 @@ static int menu(void)
     static const struct opt_items sizes[] = {
         { "Theme Font", -1 }, { "Small", -1 }, { "Medium", -1 }, { "Large", -1 },
     };
+    static const struct opt_items shows[] = {
+        { "Credits and Stories", -1 }, { "Credits Only", -1 }, { "Just the Lyrics", -1 },
+    };
     int selected = 0, before, ret = AL_STAY;
     bool done = false, usb = false;
 
     MENUITEM_STRINGLIST(main_menu, "Active Listening", NULL,
                         "Back to the Music", VOLUME_ITEM "Credits", "Text Size", "Lyrics Timing",
-                        "Tap Along", "Background", "Keep Screen On",
+                        "Tap Along", "In the Breaks", "Background", "Keep Screen On",
                         "Add to Now Playing", "Quit");
 
     while (!done && !usb)
@@ -2389,18 +2455,22 @@ static int menu(void)
                 done = tapping;
                 break;
             case 5:
+                usb = rb->set_option("In the Breaks", &cfg_show, RB_INT,
+                                     shows, 3, NULL);
+                break;
+            case 6:
                 usb = rb->set_bool_options("Background", &cfg_tint,
                                            "Album Colours", -1,
                                            "Theme", -1, NULL);
                 break;
-            case 6:
+            case 7:
                 usb = rb->set_bool("Keep Screen On", &cfg_light);
                 apply_backlight();
                 break;
-            case 7:
+            case 8:
                 offer_menu_entry();
                 break;
-            case 8:
+            case 9:
                 ret = AL_QUIT;
                 done = true;
                 break;
@@ -2681,6 +2751,7 @@ static int run(void)
             if (tapping)
                 end_tapping();
             finished = true;
+            finished_since = now;
             browsing = show_credits = false;
             redraw = true;
         }
@@ -2713,6 +2784,8 @@ static int run(void)
         if (credit >= 0 || (!card && kind == LYR_SYNCED && is_blank(current)))
             state = state * 31 + pos / (strength < 256 ? 30 : 100);
         state = state * 31 + credit + 1;
+        if (finished)
+            state = state * 31 + finished_note() * 8 + note_part / 32;
         state = state * 31 + (tapping ? tap_line + 1 : 0);
         state = state * 31 + (card ? card_note() : 0) + show_credits;
         state = state * 31 + (show_queue ? queue_current() * 512 + queue_at + 1 : 0);
@@ -2783,6 +2856,7 @@ enum plugin_status plugin_start(const void *parameter)
     ALIGN_BUFFER(work_buf, work_size, 32);
     configfile_load(CFG_FILE, config, ARRAYLEN(config), 1);
     cfg_size = MAX(0, MIN(cfg_size, 3));
+    cfg_show = MAX(0, MIN(cfg_show, 2));
     tint = default_tint;
 
     /* not FONT_UI: in 4.0 that is not the theme's font inside a plugin */

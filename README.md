@@ -16,6 +16,12 @@ and who is playing, right on your Rockbox player. No phone, no internet.
 - **The story behind the song.** Where the title came from, what went wrong in the
   studio, whose baby you can hear crying: a few sentences from Wikipedia, between the
   credits. Songs without lyrics get them too, all the way through.
+- **It knows your library.** "Steve Albini also recorded *Yanqui U.X.O.*", or "You have
+  the song this one samples": it points out the producers, studios and musicians that
+  your albums share.
+- **A beginning and an end.** An album opens with where it was made and when it came
+  out. After the last song you read what became of it: charts, sales, awards.
+- **As much as you like.** Too much to read? Show only the credits, or just the lyrics.
 - **Looks like your theme.** It picks up the colours and font of the theme you
   already use, light or dark. Or take the colours from the album cover.
 - **Your whole library in one go.** One command gets lyrics and credits from
@@ -171,6 +177,9 @@ Credits also appear on the title card, and fill the screen during instrumental
 breaks until the singing is about to resume. An album stored as one file is shown
 song by song once it has credits.
 
+*In the Breaks* sets what you see when nobody sings: credits and stories, credits only,
+or just the lyrics.
+
 *Lyrics Timing* fixes a song whose lyrics run early or late, and saves the
 correction in its `.lrc` file. *Keep Screen On* is on by default; turn it off to
 save battery. Chinese, Japanese and Korean lyrics need the Rockbox font package.
@@ -235,6 +244,8 @@ delete `~/.cache/rblyrics`.
   producers, studios, samples, and the original artist of a cover. When only the
   members of the band are known, that is what it says. `--upgrade` adds what is new to
   files from an earlier version.
+- Run `credits` on the whole library, not on one album: at the end it compares all
+  albums with each other, without internet, and notes what they have in common.
 - The stories are sentences from English Wikipedia
   ([CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)). The first line of
   `album.credits` links to the articles they come from. Do not like one? Delete its
