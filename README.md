@@ -12,6 +12,7 @@ and who is playing, right on your Rockbox player. No phone, no internet.
 - **Meet the band in the breaks.** When the singing stops, the credits take over:
   who is on guitar, who wrote it, where it was recorded, what it samples, whose song
   it was first. The lyrics are back before the next line.
+  No credits known? Then you see the album cover.
 - **Looks like your theme.** It picks up the colours and font of the theme you
   already use, light or dark. Or take the colours from the album cover.
 - **Your whole library in one go.** One command gets lyrics and credits from

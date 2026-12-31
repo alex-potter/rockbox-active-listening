@@ -534,7 +534,8 @@ static void layout_lyrics(void)
         }
         l->nrows = nrows - l->row;
         l->y = y;
-        l->h = MAX(l->nrows, 1) * fh;
+        /* a break is only three dots: no need for a whole empty line */
+        l->h = l->nrows > 0 ? l->nrows * fh : kind == LYR_SYNCED ? MAX(fh / 2, 8) : fh;
         if (kind == LYR_PLAIN)  /* verses, not separate lines */
             y += is_blank(i) ? fh / 2 : l->h + 2;
         else
@@ -1279,18 +1280,27 @@ static int break_notes(int i, long *from, long *until)
     return (*until - *from) / NOTE_MS;
 }
 
-/* The credit to show now, or -1 to show the lyrics. Each break carries on
- * where the one before stopped. */
+#define SHOW_LYRICS -1
+#define SHOW_COVER  -2
+
+/* The credit to show now, SHOW_COVER for a song without credits, or
+ * SHOW_LYRICS. Each break carries on where the one before stopped. */
 static int break_credit(int current, long pos, int *strength)
 {
     long from, until, at = pos + offset_ms, start, end;
     int i, n, count, before = 0;
 
     if (browsing || kind != LYR_SYNCED || nlines == 0)
-        return -1;
+        return SHOW_LYRICS;
     count = break_notes(current, &from, &until);
     if (count == 0 || at < from || at >= until)
-        return -1;
+        return SHOW_LYRICS;
+    if (nth_credit(0) < 0)
+    {
+        *strength = MIN(256, MIN(at - from, until - at) * 256 / FADE_MS);
+        return have_art || track.album[0] || track.artist[0] ? SHOW_COVER :
+                                                               SHOW_LYRICS;
+    }
     n = MIN((at - from) / NOTE_MS, count - 1);
     start = from + n * NOTE_MS;
     end = n == count - 1 ? until : start + NOTE_MS;
@@ -1307,20 +1317,52 @@ static void draw_centred(int y, const char *s, int font, unsigned colour)
     draw_clipped((LCD_WIDTH - w) / 2, y, w, s, font, colour);
 }
 
+/* The cover, with the album and year below it if there is room */
+static void draw_cover(int strength, int dots_y)
+{
+    char text[sizeof(track.album) + 16];
+    int sh = rb->font_get(font_small)->height, h = art.height, y;
+    bool label = track.album[0] && h + sh + 14 <= dots_y - VIEW_Y;
+
+    if (label)
+        h += sh + 6;
+    y = VIEW_Y + (dots_y - VIEW_Y - h) / 2 - 2;
+    rb->lcd_set_drawmode(DRMODE_SOLID);
+    rb->lcd_bitmap(art_pixels, (LCD_WIDTH - art.width) / 2, y,
+                   art.width, art.height);
+    rb->lcd_set_drawmode(DRMODE_FG);
+    if (label)
+    {
+        rb->snprintf(text, sizeof(text), "%s%s%s", track.album,
+                     credits.year[0] ? ", " : "", credits.year);
+        y += art.height + 6;
+        draw_centred(y, text, font_small, ink(strength * 200 / 256, y));
+    }
+}
+
 static void draw_break(int credit, int strength, int progress)
 {
-    const char *s = credit_names(credit), *p;
+    const char *role = credit >= 0 ? credit_role(credit) :
+                       track.album[0] ? "from the album" : "by";
+    const char *s = credit >= 0 ? credit_names(credit) :
+                    track.album[0] ? track.album : track.artist, *p;
     int font = font_for(s, rb->strlen(s), font_lyric);
     int fh = rb->font_get(font)->height;
     int sh = rb->font_get(font_small)->height;
     int dots_y = VIEW_Y + VIEW_H - 24, max_rows, n = 0, y;
 
+    draw_dots((LCD_WIDTH - DOTS_W) / 2, dots_y, 0, 256, progress);
+    if (credit == SHOW_COVER && have_art)
+    {
+        draw_cover(strength, dots_y);
+        return;
+    }
     max_rows = MAX(1, (dots_y - VIEW_Y - sh - 16) / fh);
     for (p = s; *p && n < max_rows; n++)
         for (p += fit_text(p, TEXT_W, font); *p == ' '; p++);
 
     y = VIEW_Y + (dots_y - VIEW_Y - sh - 6 - n * fh) / 2;
-    draw_centred(y, credit_role(credit), font_small,
+    draw_centred(y, role, font_small,
                  blend(col_accent, strength * 230 / 256, y));
     y += sh + 6;
     for (; n > 0; n--, y += fh)
@@ -1341,7 +1383,6 @@ static void draw_break(int credit, int strength, int progress)
         while (*s == ' ')
             s++;
     }
-    draw_dots((LCD_WIDTH - DOTS_W) / 2, dots_y, 0, 256, progress);
 }
 
 static int line_strength(int i, int current)
@@ -2288,7 +2329,7 @@ static int run(void)
         current = browsing ? browse_line : kind == LYR_SYNCED ? line_at(pos) : 0;
         card = (card_until || kind < LYR_PLAIN) && !show_credits &&
                !show_queue;
-        credit = card || show_credits || show_queue ? -1 :
+        credit = card || show_credits || show_queue ? SHOW_LYRICS :
                  break_credit(current, pos, &strength);
         moving = !finished && !card && !show_credits && !show_queue &&
                  update_scroll(current, pos, ticks);
@@ -2324,7 +2365,7 @@ static int run(void)
                 }
                 else if (card)
                     draw_track_card();
-                else if (credit >= 0)
+                else if (credit != SHOW_LYRICS)
                 {
                     draw_break(credit, strength, gap_progress(current, pos));
                     draw_header(pos);
