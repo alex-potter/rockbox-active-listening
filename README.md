@@ -1,12 +1,35 @@
 # Active Listening for Rockbox
 
-Follow the lyrics of an album as it plays, on the Aigo Eros Q / K.
+**Put an album on and actually listen to it.** Synced lyrics that follow the song,
+and who is playing, right on your Rockbox player. No phone, no internet.
 
-![Title card, lyrics lighting up word by word, and credits](docs/screens.png)
+<p align="center">
+  <img src="docs/themes.gif" width="480" alt="Lyrics and credits in six Rockbox themes: AdwaitaPod light and dark, Twist, Themify 2, Spotish and NeonVHS">
+</p>
 
-- `plugin/` - the Rockbox plugin, opened from Now Playing
-- `cli/rblyrics` - gets lyrics for the albums in your library
-- `dist/` - ready-made packages for the player
+- **Lyrics, line by line.** They scroll with the music. Turn the wheel to browse,
+  press Play to jump to a line.
+- **Meet the band in the breaks.** When the singing stops, the credits take over:
+  who is on guitar, who wrote it, who produced it. The lyrics are back before the
+  next line.
+- **Looks like your theme.** It picks up the colours and font of the theme you
+  already use, light or dark. Or take the colours from the album cover.
+- **Your whole library in one go.** One command gets lyrics and credits from
+  [LRCLIB](https://lrclib.net) and [MusicBrainz](https://musicbrainz.org) and puts
+  them next to your songs. After that everything works offline.
+- **Save a moment.** Hold Menu when something gives you goosebumps: the song, time
+  and line are written to a text file.
+- **Made for albums.** A queue, a title card for each song, and even albums stored
+  as one long file are shown song by song.
+
+It runs on the **Aigo Eros Q / K** with the native Rockbox port. Free and open
+source.
+
+**Download:** [for Rockbox 4.0](https://github.com/alex-potter/rockbox-active-listening/raw/main/dist/active-listening-4.0.zip) ·
+[for development builds `7bb5714` and `8523fca210`](https://github.com/alex-potter/rockbox-active-listening/raw/main/dist/active-listening-dev-7bb5714.zip)
+
+Something not working, or an idea? [Open an issue](https://github.com/alex-potter/rockbox-active-listening/issues).
+If you like it, a star helps other Rockbox listeners find it.
 
 ## Quick start
 
@@ -17,6 +40,12 @@ Follow the lyrics of an album as it plays, on the Aigo Eros Q / K.
    active_listening. Press Play to add it to the hold-Menu list.
 4. From then on: hold Menu in Now Playing and choose Active Listening. In there,
    hold Play for the credits and press Menu for the queue.
+
+## What is in here
+
+- `plugin/` - the Rockbox plugin, opened from Now Playing
+- `cli/rblyrics` - gets lyrics and credits for the albums in your library
+- `dist/` - ready-made packages for the player
 
 ## 1. Install on the player
 
@@ -61,8 +90,9 @@ before it starts. The same without questions:
     cli/rblyrics status /path/to/Music      # coverage per album
     cli/rblyrics copy   ~/Music /path/to/player/Music
 
-Where LRCLIB knows the time of every word, the file has it too, and the plugin
-lights up each word as it is sung. (Backing vocals, in brackets, are dimmer.)
+The plugin lights up each line as it is sung, with backing vocals, in brackets,
+dimmer. Where LRCLIB knows the time of every word the file has it too, for other
+players; the plugin does not use it.
 Live takes and demos without lyrics of their own get the studio song's words,
 untimed.
 
@@ -102,6 +132,8 @@ Run `cli/rblyrics` again. It only looks up songs and albums that have nothing ye
 
 ## 3. Listen
 
+![Title card, lyrics line by line, and credits during a break](docs/screens.png)
+
 Start an album, hold Menu in Now Playing, and choose Active Listening.
 
 | Button | Does |
@@ -118,7 +150,8 @@ Start an album, hold Menu in Now Playing, and choose Active Listening.
 The colours and font follow the current theme. *Background* switches to colours
 from the album cover, *Text Size* to larger or smaller lettering.
 
-Credits also appear on the title card and during long instrumental breaks. An
+Credits also appear on the title card, and fill the screen during instrumental
+breaks until the singing is about to resume. An
 album stored as one file is shown song by song once it has credits.
 
 *Lyrics Timing* fixes a song whose lyrics run early or late, and saves the
@@ -152,3 +185,6 @@ Tests for the command line tool: `python3 -m unittest discover tests`
 The plugin is GPL v2 or later, like Rockbox (see `LICENSE`). The `*-ActiveListening.fnt`
 fonts are converted from Open Sans (Apache License 2.0, see
 `fonts/ActiveListening-LICENSE.txt`).
+
+The recording at the top was made in the Rockbox simulator. The covers and the few
+lines of lyrics in it belong to their owners, and the themes to their authors.
