@@ -22,25 +22,32 @@
 #define PLUGIN_PATH  PLUGIN_APPS_DIR "/" PLUGIN_NAME
 #define MOMENTS_FILE "/listening-moments.txt"
 
+#if PLUGIN_BUFFER_SIZE >= 0x100000
 #define MAX_RAW      (256*1024)  /* a whole album with word timing fits */
 #define MAX_TEXT     (128*1024)
+#else                            /* iPod Video: 512 KB for everything */
+#define MAX_RAW      (128*1024)
+#define MAX_TEXT     (64*1024)
+#endif
 #define MAX_CREDITS  48
 #define MAX_PARTS    40
 #define MAX_LINES    1600
 #define MAX_ROWS     3200
 #define MAX_ROW_LEN  200
 
-#define MARGIN       16
-#define HEADER_H     30
+#define MARGIN       (LCD_WIDTH >= 300 ? 16 : 10)
+#define HEADER_H     (LCD_HEIGHT >= 200 ? 30 : 22)
+#define HEADER_Y     (LCD_HEIGHT >= 200 ? 8 : 4)
 #define FOOTER_H     12
 #define VIEW_Y       HEADER_H
 #define VIEW_H       (LCD_HEIGHT - HEADER_H - FOOTER_H)
 #define TEXT_W       (LCD_WIDTH - 2*MARGIN)
-#define ART_SIZE     128
+#define ART_SIZE     (LCD_WIDTH * 2 / 5)
 
 #define CARD_TICKS   (4*HZ)
 #define BROWSE_TICKS (6*HZ)
 #define TOAST_TICKS  (2*HZ)
+#define VOLUME_TICKS (4*HZ)
 #define NOTE_MS      3500    /* how long each credit shows */
 #define BREAK_IN_MS  600     /* the credits fill the screen this long into */
 #define BREAK_OUT_MS 2000    /* a break, and make way before the singing */
@@ -53,10 +60,51 @@
 enum {
     AL_WHEEL_FWD = LAST_ACTION_PLACEHOLDER + 1,
     AL_WHEEL_BACK,
+    AL_SELECT,
+    AL_SETTINGS,
 };
 
-/* In the WPS the wheel opens the playlist; in here it browses the lyrics. */
+/* The Eros Q has Menu, Play, Back and volume buttons around its wheel. Others
+ * have one in the middle of the wheel instead (AL_MIDDLE), and some of them no
+ * buttons for the volume (AL_VOLUME: an item in our menu, then the wheel) */
+#if CONFIG_KEYPAD == IPOD_4G_PAD
+#define AL_MIDDLE       BUTTON_SELECT
+#define AL_VOLUME
+#define AL_BACK_BUTTON  BUTTON_MENU
+#define AL_PLAY_BUTTON  BUTTON_PLAY
+#elif CONFIG_KEYPAD == SANSA_FUZE_PAD || CONFIG_KEYPAD == SANSA_E200_PAD
+#define AL_MIDDLE       BUTTON_SELECT
+#define AL_VOLUME
+#define AL_BACK_BUTTON  BUTTON_DOWN
+#define AL_PLAY_BUTTON  BUTTON_UP
+#elif CONFIG_KEYPAD == FIIO_M3K_PAD
+#define AL_MIDDLE       BUTTON_SELECT
+#define AL_BACK_BUTTON  BUTTON_BACK
+#define AL_PLAY_BUTTON  BUTTON_PLAY
+#endif
+
+#ifdef AL_MIDDLE
+#define HOLD_FOR_LIST "Hold Select"
+#else
+#define HOLD_FOR_LIST "Hold Menu"
+#endif
+#ifdef AL_VOLUME
+#define VOLUME_ITEM   "Volume",
+#else
+#define VOLUME_ITEM
+#endif
+
+/* In the WPS the wheel opens the playlist or sets the volume; in here it
+ * browses the lyrics. */
 static const struct button_mapping al_buttons[] = {
+#ifdef AL_MIDDLE
+    { AL_SELECT,              AL_MIDDLE|BUTTON_REL,         AL_MIDDLE },
+    { ACTION_WPS_CONTEXT,     AL_MIDDLE|BUTTON_REPEAT,      AL_MIDDLE },
+    { ACTION_WPS_BROWSE,      AL_BACK_BUTTON|BUTTON_REL,    AL_BACK_BUTTON },
+    { AL_SETTINGS,            AL_BACK_BUTTON|BUTTON_REPEAT, AL_BACK_BUTTON },
+    { ACTION_WPS_PLAY,        AL_PLAY_BUTTON|BUTTON_REL,    AL_PLAY_BUTTON },
+    { ACTION_WPS_QUICKSCREEN, AL_PLAY_BUTTON|BUTTON_REPEAT, AL_PLAY_BUTTON },
+#endif
 #if defined(BUTTON_SCROLL_FWD) && defined(BUTTON_SCROLL_BACK)
     { AL_WHEEL_FWD,  BUTTON_SCROLL_FWD,                BUTTON_NONE },
     { AL_WHEEL_FWD,  BUTTON_SCROLL_FWD|BUTTON_REPEAT,  BUTTON_NONE },
@@ -129,7 +177,6 @@ static const struct rgb default_tint = { 58, 66, 96 };
 static struct rgb tint;                     /* from the album cover */
 static struct rgb col_bg, col_text, col_accent;     /* in use */
 static fb_data art_pixels[ART_SIZE * ART_SIZE];
-static fb_data backdrop[LCD_WIDTH * LCD_HEIGHT];
 static struct bitmap art;
 static bool have_art;
 static char art_key[MAX_PATH * 2];
@@ -159,6 +206,9 @@ static int  browse_line;
 static long browse_until;
 static long seek_to = -1;       /* >= 0 while fast forwarding or rewinding */
 static long seek_step;
+#ifdef AL_VOLUME
+static long volume_until;       /* tick; the wheel sets the volume until then */
+#endif
 static int  scroll_fp = -1;     /* scroll position, 1/16 pixel; -1 = snap */
 static long listened_ticks;
 static int  moments;
@@ -592,12 +642,30 @@ static struct {
     struct { long start; char title[72]; } song[MAX_PARTS];
 } credits;
 
+/* MusicBrainz writes U+2010 for a hyphen, which many fonts do not have */
+static void plain_hyphens(char *s)
+{
+    char *out = s;
+    while (*s)
+    {
+        if (!rb->memcmp(s, "\xE2\x80\x90", MIN(3, rb->strlen(s))) && s[1] && s[2])
+        {
+            *out++ = '-';
+            s += 3;
+        }
+        else
+            *out++ = *s++;
+    }
+    *out = '\0';
+}
+
 static int keep_credit_text(const char *text)
 {
     int at = credits.used;
     size_t room = sizeof(credits.buf) - at;
     rb->strlcpy(credits.buf + at, text, room);
-    credits.used += MIN(rb->strlen(text) + 1, room);
+    plain_hyphens(credits.buf + at);
+    credits.used += rb->strlen(credits.buf + at) + 1;
     credits.used = MIN(credits.used, (int)sizeof(credits.buf) - 1);
     return at;
 }
@@ -656,6 +724,7 @@ static void load_credits(long elapsed)
         }
         else if (listed && !rb->strncmp(line, "@title\t", 7))
         {
+            plain_hyphens(line + 7);
             rb->strlcpy(credits.song[credits.parts-1].title, line + 7,
                         sizeof(credits.song[0].title));
             if (wanted)
@@ -897,32 +966,32 @@ static unsigned ink(int strength, int y)
  * Drawing
  * ====================================================================== */
 
-/* Render the gradient once per colour, dithered so that it does not band */
-static void render_background(void)
+/* The gradient, dithered so that it does not band. The pattern repeats every
+ * four pixels, so a row is quick to make and needs no full-screen buffer. */
+static void draw_gradient(void)
 {
     static const unsigned char bayer[4][4] = {
         { 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11, 1, 9 }, { 15, 7, 13, 5 }
     };
-    static struct rgb rendered = { -1, -1, -1 };
+    static fb_data row[LCD_WIDTH];
     const struct rgb *t = &col_bg;
     int x, y;
 
-    if (!rb->memcmp(&rendered, t, sizeof(rendered)))
-        return;
-    rendered = *t;
     for (y = 0; y < LCD_HEIGHT; y++)
     {
         /* 24.8 fixed point; a display step is 8 for red and blue, 4 for green */
         int k = 256 - y * 200 / LCD_HEIGHT;
-        for (x = 0; x < LCD_WIDTH; x++)
+        for (x = 0; x < 4; x++)
         {
-            int d = bayer[y & 3][x & 3];
+            int d = bayer[y & 3][x];
             int r = (t->r * k + d * 128) >> 8;
             int g = (t->g * k + d * 64) >> 8;
             int b = (t->b * k + d * 128) >> 8;
-            backdrop[y * LCD_WIDTH + x] =
-                FB_RGBPACK(MIN(r, 255), MIN(g, 255), MIN(b, 255));
+            row[x] = FB_RGBPACK(MIN(r, 255), MIN(g, 255), MIN(b, 255));
         }
+        for (; x < LCD_WIDTH; x++)
+            row[x] = row[x - 4];
+        rb->lcd_bitmap(row, 0, y, LCD_WIDTH, 1);
     }
 }
 
@@ -932,10 +1001,7 @@ static void draw_background(void)
     rb->lcd_set_viewport(NULL);
     rb->lcd_set_drawmode(DRMODE_SOLID);
     if (cfg_tint)
-    {
-        render_background();
-        rb->lcd_bitmap(backdrop, 0, 0, LCD_WIDTH, LCD_HEIGHT);
-    }
+        draw_gradient();
     else
     {
         rb->lcd_set_foreground(ink(0, 0));
@@ -1076,6 +1142,7 @@ static const char *queue_title(int n)
         if (name != id3.title && (dot = rb->strrchr(name, '.')))
             *dot = '\0';
         rb->strlcpy(cache[slot].title, name, sizeof(cache[slot].title));
+        plain_hyphens(cache[slot].title);
         return cache[slot].title;
     }
     dot = rb->strrchr(name, '.');
@@ -1126,7 +1193,7 @@ static void draw_footer(long pos)
 static void draw_header(long pos)
 {
     char right[32];
-    int y = 8, w;
+    int y = HEADER_Y, w;
 
     if (show_queue)
         rb->snprintf(right, sizeof(right), "Queue %d/%d", queue_at + 1,
@@ -1386,26 +1453,29 @@ static void draw_card(const char *small, const char *big, const char *line1,
                       const char *line2, const char *line3, const char *note)
 {
     int x = MARGIN, y, width = TEXT_W, sh = rb->font_get(font_small)->height;
+    int bottom;
 
     if (have_art)
     {
         int ax = MARGIN + (ART_SIZE - art.width) / 2;
-        int ay = (LCD_HEIGHT - art.height) / 2 - 8;
+        int ay = MAX(6, (LCD_HEIGHT - art.height) / 2 - 8);
         rb->lcd_set_drawmode(DRMODE_SOLID);
         rb->lcd_bitmap(art_pixels, ax, ay, art.width, art.height);
         rb->lcd_set_drawmode(DRMODE_FG);
         x += ART_SIZE + 14;
         width -= ART_SIZE + 14;
     }
-    y = (LCD_HEIGHT - ART_SIZE) / 2 - 8;
+    bottom = LCD_HEIGHT - FOOTER_H - (note ? sh + 8 : 0);
+    y = LCD_HEIGHT >= 200 ? (LCD_HEIGHT - ART_SIZE) / 2 - 8 : 6;
     draw_clipped(x, y, width, small, font_small, blend(col_accent, 230, y));
     y += sh + 4;
-    y = draw_wrapped(x, y, width, 3, big, font_lyric, ink(256, y)) + 4;
+    y = draw_wrapped(x, y, width, LCD_HEIGHT >= 200 ? 3 : 2, big, font_lyric, ink(256, y)) + 4;
     draw_clipped(x, y, width, line1, font_small, ink(200, y));
     y += sh + 2;
     draw_clipped(x, y, width, line2, font_small, ink(130, y));
     y += sh + 2;
-    draw_clipped(x, y, width, line3, font_small, ink(130, y));
+    if (y + sh <= bottom)
+        draw_clipped(x, y, width, line3, font_small, ink(130, y));
     if (note)
     {
         int w = MIN(text_width(note, rb->strlen(note), font_small), TEXT_W);
@@ -1427,7 +1497,7 @@ static void draw_track_card(void)
     char small[40], text[MAX_ROW_LEN], from[80];
     int i, n = card_note();
 
-    rb->snprintf(small, sizeof(small), "Track %d of %d",
+    rb->snprintf(small, sizeof(small), LCD_WIDTH >= 220 ? "Track %d of %d" : "%d of %d",
                  track.number, track.total);
     rb->snprintf(from, sizeof(from), "%s%s%s", credits.year,
                  credits.year[0] && credits.label[0] ? " - " : "", credits.label);
@@ -1521,6 +1591,7 @@ static void draw_finished(void)
 static void copy_tag(char *dst, size_t size, const char *tag, const char *alt)
 {
     rb->strlcpy(dst, tag && tag[0] ? tag : alt, size);
+    plain_hyphens(dst);
 }
 
 static void start_card(bool show)
@@ -1676,10 +1747,19 @@ static int load_font(int px)
     return rb->file_exists(path) ? rb->font_load(path) : -1;
 }
 
+/* Themes come with fonts that only hold digits, for their clocks */
+static bool has_letters(int id)
+{
+    const struct font *f = id >= 0 ? rb->font_get(id) : NULL;
+    return f && f->firstchar <= 'A' && f->firstchar + f->size > 'z' &&
+           text_width("i", 1, id) != text_width("W", 1, id);
+}
+
 /* Labels: a small size of the theme's font if there is one, else our own */
 static int load_label_font(void)
 {
-    static const char sizes[] = { 16, 15, 14, 17, 13, 18 };
+    static const char sizes[] = { 16, 15, 14, 17, 13, 18, 12, 11, 10 };
+    int limit = rb->font_get(font_theme)->height;
     char path[MAX_PATH];
     const char *name = (const char *)rb->global_settings->font_file;
     const char *family = rb->strrchr(name, '/');
@@ -1693,12 +1773,20 @@ static int load_label_font(void)
     for (i = 0; *family == '-' && family[1] && i < sizeof(sizes); i++)
     {
         const char *ext = rb->strrchr(family, '.');
+        if (sizes[i] > limit)
+            continue;
         rb->snprintf(path, sizeof(path), ROCKBOX_DIR "/fonts/%d%s%s", sizes[i],
                      family, ext && !rb->strcmp(ext, ".fnt") ? "" : ".fnt");
         if (rb->file_exists(path))
-            return rb->font_load(path);
+        {
+            int id = rb->font_load(path);
+            if (has_letters(id))
+                return id;
+            if (id >= 0)
+                rb->font_unload(id);
+        }
     }
-    return load_font(15);
+    return limit >= 14 ? load_font(15) : -1;
 }
 
 static void load_fonts(void)
@@ -1813,8 +1901,8 @@ static bool add_to_menu(void)
 
 static void offer_menu_entry(void)
 {
-    if (rb->yesno_pop("Add to the hold-Menu list?"))
-        rb->splashf(HZ*2, add_to_menu() ? "Hold Menu in Now Playing" :
+    if (rb->yesno_pop("Add to the list in Now Playing?"))
+        rb->splashf(HZ*2, add_to_menu() ? HOLD_FOR_LIST " in Now Playing" :
                                           "Could not add it");
     cfg_asked = true;
     configfile_save(CFG_FILE, config, ARRAYLEN(config), 1);
@@ -1832,6 +1920,15 @@ static void apply_backlight(void)
 
 enum { AL_STAY, AL_QUIT, AL_USB };
 
+static void show_volume(void)
+{
+    char msg[32];
+    rb->snprintf(msg, sizeof(msg), "Volume %d %s",
+                 rb->sound_val2phys(SOUND_VOLUME, rb->global_status->volume),
+                 rb->sound_unit(SOUND_VOLUME));
+    show_toast(msg);
+}
+
 static int menu(void)
 {
     static const struct opt_items sizes[] = {
@@ -1841,13 +1938,24 @@ static int menu(void)
     bool done = false, usb = false;
 
     MENUITEM_STRINGLIST(main_menu, "Active Listening", NULL,
-                        "Back to the Music", "Credits", "Text Size", "Lyrics Timing",
+                        "Back to the Music", VOLUME_ITEM "Credits", "Text Size", "Lyrics Timing",
                         "Background", "Keep Screen On",
                         "Add to Now Playing", "Quit");
 
     while (!done && !usb)
     {
-        switch (rb->do_menu(&main_menu, &selected, NULL, false))
+        int choice = rb->do_menu(&main_menu, &selected, NULL, false);
+#ifdef AL_VOLUME
+        if (choice == 1)
+        {
+            volume_until = *rb->current_tick + VOLUME_TICKS;
+            show_volume();
+            break;
+        }
+        if (choice > 1)
+            choice--;
+#endif
+        switch (choice)
         {
             case 1:
                 open_credits();
@@ -1937,19 +2045,28 @@ static bool step_part(int step)
     return true;
 }
 
-static void show_volume(void)
-{
-    char msg[32];
-    rb->snprintf(msg, sizeof(msg), "Volume %d %s",
-                 rb->sound_val2phys(SOUND_VOLUME, rb->global_status->volume),
-                 rb->sound_unit(SOUND_VOLUME));
-    show_toast(msg);
-}
-
 static int handle_action(int action)
 {
+#ifdef AL_MIDDLE
+    if (action == AL_SELECT)    /* choose; with nothing to choose, the queue */
+        action = show_queue || (browsing && kind == LYR_SYNCED) ?
+                 ACTION_WPS_PLAY : ACTION_WPS_MENU;
+#endif
+#ifdef AL_VOLUME
+    if (volume_until && TIME_BEFORE(*rb->current_tick, volume_until) &&
+        (action == AL_WHEEL_FWD || action == AL_WHEEL_BACK))
+    {
+        volume_until = *rb->current_tick + VOLUME_TICKS;
+        action = action == AL_WHEEL_FWD ? ACTION_WPS_VOLUP : ACTION_WPS_VOLDOWN;
+    }
+    else
+        volume_until = 0;
+#endif
     switch (action)
     {
+        case AL_SETTINGS:
+            show_queue = false;
+            return menu();
         case AL_WHEEL_FWD:
         case AL_WHEEL_BACK:
             if (show_queue)
