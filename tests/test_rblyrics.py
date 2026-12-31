@@ -263,7 +263,8 @@ class Stories(unittest.TestCase):
              "The guitar demo was recorded first and peaked at number one in the charts.\n"
              "== Reception ==\nOne critic loved the guitar demo recorded in the basement.\n",
              "Album": "== Recording ==\n\"Second\" was accidentally recorded without a drummer.\n"
-             "The drums were recorded in a kitchen because of its echo.\n"}
+             "The drums were recorded in a kitchen because of its echo.\n"
+                      "The first demo was recorded for Hits Vol. 2 in one night.\n"}
 
     def wiki(self, titles, prop, **_):
         if prop == "extracts":
@@ -284,6 +285,7 @@ class Stories(unittest.TestCase):
         self.assertEqual(told(second)[0], '"Second" was accidentally recorded without a drummer.')
         everything = " ".join(told(first) + told(second))
         self.assertEqual(everything.count("kitchen"), 1)
+        self.assertIn("Hits Vol. 2 in one night.", everything)
         for wrong in ("noise", "brother", "charts", "critic"):
             self.assertNotIn(wrong, everything)
 

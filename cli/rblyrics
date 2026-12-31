@@ -1025,7 +1025,7 @@ def tell(article):
         if not part or DULL_PART.match(part) or heading and DULL_PART.match(heading[2]):
             continue
         for sentence in re.split(
-                r"(?<=[.!?])(?<!\b[A-Z]\.)(?<!\b(?:Mr|Dr|St|Jr|vs|ft|No)\.)(?<!\bfeat\.)"
+                r"(?<=[.!?])(?<!\b[A-Z]\.)(?<!\b(?:Mr|Dr|St|Jr|vs|ft|No|Pt)\.)(?<!\b(?:Mrs|Vol|Inc|Ltd)\.)(?<!\bfeat\.)"
                 r'\s+(?=["\u201c]?[A-Z0-9])', " ".join(block.split())):
             sentence = FILLED.sub("", sentence, count=1) if FILLED.match(sentence) else sentence
             sentence = sentence[:1].upper() + sentence[1:]
