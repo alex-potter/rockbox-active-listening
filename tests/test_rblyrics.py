@@ -1,5 +1,6 @@
 """Run with: python3 -m unittest discover tests   (needs ffmpeg)"""
 import argparse
+import hashlib
 import json
 import os
 import subprocess
@@ -261,6 +262,23 @@ class CueSheets(unittest.TestCase):
 class FakeLrclib(BaseHTTPRequestHandler):
     hits, busy = [], 0
 
+    published = []
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/request-challenge":
+            code, body = 200, {"prefix": "abc", "target": "00FF" + "0" * 60}
+        else:
+            digest = hashlib.sha256(
+                self.headers["X-Publish-Token"].replace(":", "", 1).encode()).hexdigest()
+            self.published.append((self.path, digest <= "00ff" + "0" * 60, body))
+            code, body = 201, None
+        data = json.dumps(body).encode() if body else b""
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
     def do_GET(self):
         url = urlparse(self.path)
         title = parse_qs(url.query)["track_name"][0]
@@ -397,6 +415,33 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(self.files(), {"Timed.lrc"})
         self.assertFalse((books / "Book.lrc").exists())
         self.assertNotEqual(self.run_cli(answers="").returncode, 0)
+
+    def test_share(self):
+        lines = "[00:01.00]One\n[00:03.00]Two\n[00:05.00]\n[00:09.00]Three\n[00:12.00]Four\n"
+        for title in ("Mine", "Common", "Hasty", "Downloaded"):
+            self.make(title)
+            text = {"Hasty": "[00:01.00]a\n[00:01.10]b\n[00:01.20]c\n[00:01.30]d\n"}
+            marker = rb.MADE_BY if title == "Downloaded" else rb.TAPPED + "\n"
+            (self.album / f"{title}.lrc").write_text(marker + text.get(title, lines))
+        FakeLrclib.published.clear()
+        run = lambda answers: subprocess.run(
+            [sys.executable, str(SCRIPT), "share", str(self.album)], capture_output=True,
+            text=True, input=answers, env={
+                **os.environ, "XDG_CACHE_HOME": self.cache, "RBLYRICS_GAP": "0",
+                "RBLYRICS_API": f"http://127.0.0.1:{self.server.server_address[1]}"})
+        self.assertIn("3 songs that you timed", run("\n\n").stdout)
+        self.assertEqual(FakeLrclib.published, [])      # no is the default
+
+        out = run("\ny\n").stdout          # Common: no, Hasty: refused, Mine: yes
+        self.assertIn("already has timed lyrics", out)
+        self.assertIn("too fast", out)
+        (where, solved, sent), = FakeLrclib.published
+        self.assertEqual((where, solved, sent["trackName"]), ("/publish", True, "Mine"))
+        self.assertEqual(sent["plainLyrics"], "One\nTwo\nThree\nFour")
+        self.assertEqual(sent["syncedLyrics"], "[00:01.00] One\n[00:03.00] Two\n"
+                         "[00:05.00]\n[00:09.00] Three\n[00:12.00] Four")
+        self.assertTrue((self.album / "Mine.lrc").read_text().startswith(rb.SHARED))
+        self.assertIn("2 songs that you timed", run("\n\n").stdout)
 
     def test_failure_is_reported(self):
         self.make("Broken")

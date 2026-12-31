@@ -62,6 +62,10 @@ enum {
     AL_WHEEL_BACK,
     AL_SELECT,
     AL_SETTINGS,
+    AL_TAP,
+    AL_TAP_STOP,
+    AL_TAP_UNDO,
+    AL_TAP_QUIT,
 };
 
 /* The Eros Q has Menu, Play, Back and volume buttons around its wheel. Others
@@ -85,8 +89,10 @@ enum {
 
 #ifdef AL_MIDDLE
 #define HOLD_FOR_LIST "Hold Select"
+#define TAP_BUTTON    "Select"
 #else
 #define HOLD_FOR_LIST "Hold Menu"
+#define TAP_BUTTON    "Play"
 #endif
 #ifdef AL_VOLUME
 #define VOLUME_ITEM   "Volume",
@@ -114,10 +120,36 @@ static const struct button_mapping al_buttons[] = {
     LAST_ITEM_IN_LIST__NEXTLIST(CONTEXT_WPS)
 };
 
+/* While tapping along, buttons count when they go down, not when released */
+#ifdef BUTTON_NEXT
+#define AL_NEXT_BUTTON  BUTTON_NEXT
+#define AL_PREV_BUTTON  BUTTON_PREV
+#else
+#define AL_NEXT_BUTTON  BUTTON_RIGHT
+#define AL_PREV_BUTTON  BUTTON_LEFT
+#endif
+#ifndef AL_MIDDLE
+#define AL_BACK_BUTTON  BUTTON_BACK
+#define AL_PLAY_BUTTON  BUTTON_PLAY
+#endif
+
+static const struct button_mapping tap_buttons[] = {
+    { AL_TAP,      AL_PLAY_BUTTON, BUTTON_NONE },
+#ifdef AL_MIDDLE
+    { AL_TAP,      AL_MIDDLE,      BUTTON_NONE },
+#endif
+    { AL_TAP_STOP, AL_NEXT_BUTTON, BUTTON_NONE },
+    { AL_TAP_UNDO, AL_PREV_BUTTON, BUTTON_NONE },
+    { AL_TAP_QUIT, AL_BACK_BUTTON, BUTTON_NONE },
+    LAST_ITEM_IN_LIST__NEXTLIST(CONTEXT_WPS)
+};
+
+static bool tapping;            /* the listener is timing the lyrics */
+
 static const struct button_mapping *al_context(int context)
 {
     (void)context;
-    return al_buttons;
+    return tapping ? tap_buttons : al_buttons;
 }
 
 /* ---- settings ------------------------------------------------------- */
@@ -209,6 +241,8 @@ static long seek_step;
 #ifdef AL_VOLUME
 static long volume_until;       /* tick; the wheel sets the volume until then */
 #endif
+static int  tap_line;           /* the next line to be tapped */
+static long tap_stop[MAX_LINES];    /* when the singing stops after a line, or -1 */
 static int  scroll_fp = -1;     /* scroll position, 1/16 pixel; -1 = snap */
 static long listened_ticks;
 static int  moments;
@@ -1199,6 +1233,8 @@ static void draw_header(long pos)
     if (show_queue)
         rb->snprintf(right, sizeof(right), "Queue %d/%d", queue_at + 1,
                      queue_length());
+    else if (tapping)
+        rb->strcpy(right, "Tap Along");
     else if (show_credits)
         rb->strcpy(right, "Credits");
     else if (browsing && kind == LYR_SYNCED)
@@ -1216,7 +1252,8 @@ static void draw_header(long pos)
 
     w = text_width(right, rb->strlen(right), font_small);
     draw_clipped(LCD_WIDTH - MARGIN - w, y, w, right, font_small,
-                 show_queue || show_credits || browsing || seek_to >= 0 || track.paused ?
+                 show_queue || show_credits || browsing || seek_to >= 0 || track.paused ||
+                 tapping ?
                  blend(col_accent, 230, y) : ink(150, y));
     draw_clipped(MARGIN, y, TEXT_W - w - 10, track.title, font_small,
                  ink(170, y));
@@ -1388,6 +1425,8 @@ static void draw_break(int credit, int strength, int progress)
 static int line_strength(int i, int current)
 {
     int d = i > current ? i - current : current - i;
+    if (tapping)
+        return i < current ? 80 : i == current ? 256 : 150;
     if (kind == LYR_PLAIN && !browsing)
         return 215;
     if (d == 0)
@@ -1659,10 +1698,15 @@ static void start_card(bool show)
         card_until = *rb->current_tick + ticks;
 }
 
+static void end_tapping(void);
+
 static void new_track(struct mp3entry *id3, bool show_card)
 {
     const char *name = rb->strrchr(id3->path, '/');
     char *dot;
+
+    if (tapping)        /* the song ran out */
+        end_tapping();
 
     rb->strlcpy(track.path, id3->path, sizeof(track.path));
     copy_tag(track.title, sizeof(track.title), id3->title,
@@ -1775,6 +1819,204 @@ static void save_moment(void)
     rb->close(fd);
     moments++;
     show_toast("Moment saved");
+}
+
+/* ======================================================================
+ * Tapping along: timing the lyrics of a song by pressing a button at the
+ * start of each line. "rblyrics share" can give the result to LRCLIB.
+ * ====================================================================== */
+
+/* The first line with words from i on; nlines if there is none */
+static int tap_next(int i)
+{
+    while (i < nlines && is_blank(i))
+        i++;
+    return i;
+}
+
+/* The last line with words before i, or -1 */
+static int tap_last(int i)
+{
+    do
+        i--;
+    while (i >= 0 && is_blank(i));
+    return i;
+}
+
+static bool write_tapped(void)
+{
+    char path[MAX_PATH], tmp[MAX_PATH + 4], old[MAX_PATH + 4], *dot;
+    bool ok;
+    int fd, i;
+
+    rb->strlcpy(path, track.path, sizeof(path));
+    dot = rb->strrchr(path, '.');
+    if (!dot || dot + 4 >= path + sizeof(path))
+        return false;
+    rb->strcpy(dot, ".lrc");
+    rb->snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    fd = rb->open(tmp, O_WRONLY|O_CREAT|O_TRUNC, 0666);
+    if (fd < 0)
+        return false;
+    ok = rb->fdprintf(fd, "[re:tapped]\n") > 0;
+    for (i = tap_next(0); i < nlines && ok; i = tap_next(i + 1))
+    {
+        long t = lines[i].time, end = tap_stop[i];
+        ok = rb->fdprintf(fd, "[%02ld:%02ld.%02ld]%s\n", t / 60000,
+                          t / 1000 % 60, t / 10 % 100,
+                          text_buf + lines[i].text) > 0;
+        if (ok && end >= 0)
+            ok = rb->fdprintf(fd, "[%02ld:%02ld.%02ld]\n", end / 60000,
+                              end / 1000 % 60, end / 10 % 100) > 0;
+    }
+    if (rb->close(fd) < 0)
+        ok = false;
+    if (!ok)
+    {
+        rb->remove(tmp);
+        return false;
+    }
+    if (rb->file_exists(path))      /* keep the timing it had before */
+    {
+        rb->snprintf(old, sizeof(old), "%s.old", path);
+        if (rb->file_exists(old))
+            rb->remove(path);
+        else
+            rb->rename(path, old);
+    }
+    return rb->rename(tmp, path) >= 0;
+}
+
+/* Stop, and save if every line has a time. Leaves the lyrics to be reloaded. */
+static void end_tapping(void)
+{
+    bool complete = tap_line >= nlines;
+
+    tapping = false;
+    show_toast(!complete ? "Timing not saved" :
+               write_tapped() ? "Timing saved!" :
+                                "Could not save timing");
+}
+
+/* Done by the listener. The button that did it must not pause the music when
+ * it is released, which is what it does outside of here. */
+static void finish_tapping(void)
+{
+    long until = *rb->current_tick + 2*HZ;
+
+    end_tapping();
+    load_lyrics();
+    while (rb->button_status() != BUTTON_NONE &&
+           TIME_BEFORE(*rb->current_tick, until))
+        rb->sleep(HZ/50);
+    rb->button_clear_queue();
+}
+
+static void start_tapping(void)
+{
+    int i;
+
+    if (kind < LYR_PLAIN || credits.parts > 1)
+    {
+        rb->splashf(HZ*2, kind < LYR_PLAIN ? "This song has no lyrics" :
+                                             "Not for whole-album files");
+        return;
+    }
+    if (!rb->yesno_pop("Tap along from the start?"))
+        return;
+    for (i = 0; i < nlines; i++)
+        lines[i].time = tap_stop[i] = -1;
+    offset_ms = 0;
+    kind = LYR_PLAIN;
+    layout_lyrics();
+    tapping = true;
+    tap_line = tap_next(0);
+    browsing = show_credits = show_queue = false;
+    card_until = 0;
+    if (track.paused)
+        rb->audio_resume();
+    track.paused = false;
+    seek(0);
+}
+
+static int tap_action(int action)
+{
+    struct mp3entry *id3 = rb->audio_current_track();
+    long now = id3 ? (long)id3->elapsed : track.elapsed;
+    int last = tap_last(tap_line);
+
+    switch (action)
+    {
+        case AL_TAP:
+            if (tap_line >= nlines)     /* all done: save */
+            {
+                finish_tapping();
+                break;
+            }
+            if (last >= 0)      /* never before the line above */
+                now = MAX(now, MAX(lines[last].time, tap_stop[last]) + 10);
+            lines[tap_line].time = now;
+            tap_line = tap_next(tap_line + 1);
+            break;
+        case AL_TAP_STOP:
+            if (last >= 0 && tap_stop[last] < 0)
+            {
+                tap_stop[last] = MAX(now, lines[last].time + 10);
+                show_toast("The singing stops");
+            }
+            if (tap_line >= nlines)
+            {
+                finish_tapping();
+            }
+            break;
+        case AL_TAP_UNDO:       /* back a little, to do the last line again */
+            if (last < 0)
+                break;
+            tap_line = last;
+            now = lines[last].time;
+            lines[last].time = tap_stop[last] = -1;
+            seek(now - 4000);
+            break;
+        case AL_TAP_QUIT:
+            if (rb->yesno_pop("Stop without saving?"))
+            {
+                tapping = false;
+                load_lyrics();
+            }
+            break;
+        case ACTION_WPS_VOLUP:
+        case ACTION_WPS_VOLDOWN:
+#ifndef AL_VOLUME               /* there the wheel, easily touched by accident */
+            rb->adjust_volume(action == ACTION_WPS_VOLUP ? 1 : -1);
+#endif
+            break;
+        default:
+            if (rb->default_event_handler(action) == SYS_USB_CONNECTED)
+            {
+                tapping = false;
+                return SYS_USB_CONNECTED;
+            }
+            break;
+    }
+    return 0;
+}
+
+/* What the buttons do, below the lyrics */
+static void draw_tap_help(void)
+{
+    const char *text = tap_line < nlines ?
+                       (LCD_WIDTH >= 300 ? TAP_BUTTON ": line starts   Next: singing stops" :
+                                           TAP_BUTTON ": line  Next: end") :
+                       (LCD_WIDTH >= 300 ? TAP_BUTTON ": save   Next: singing stops" :
+                                           TAP_BUTTON ": save  Next: end");
+    int sh = rb->font_get(font_small)->height;
+    int y = LCD_HEIGHT - FOOTER_H - sh - 4;
+
+    rb->lcd_set_drawmode(DRMODE_SOLID);
+    rb->lcd_set_foreground(ink(0, y));
+    rb->lcd_fillrect(0, y - 2, LCD_WIDTH, sh + 4);
+    rb->lcd_set_drawmode(DRMODE_FG);
+    draw_centred(y, text, font_small, blend(col_accent, 230, y));
 }
 
 /* ======================================================================
@@ -1980,7 +2222,7 @@ static int menu(void)
 
     MENUITEM_STRINGLIST(main_menu, "Active Listening", NULL,
                         "Back to the Music", VOLUME_ITEM "Credits", "Text Size", "Lyrics Timing",
-                        "Background", "Keep Screen On",
+                        "Tap Along", "Background", "Keep Screen On",
                         "Add to Now Playing", "Quit");
 
     while (!done && !usb)
@@ -2026,18 +2268,22 @@ static int menu(void)
                     save_offset();
                 break;
             case 4:
+                start_tapping();
+                done = tapping;
+                break;
+            case 5:
                 usb = rb->set_bool_options("Background", &cfg_tint,
                                            "Album Colours", -1,
                                            "Theme", -1, NULL);
                 break;
-            case 5:
+            case 6:
                 usb = rb->set_bool("Keep Screen On", &cfg_light);
                 apply_backlight();
                 break;
-            case 6:
+            case 7:
                 offer_menu_entry();
                 break;
-            case 7:
+            case 8:
                 ret = AL_QUIT;
                 done = true;
                 break;
@@ -2088,6 +2334,8 @@ static bool step_part(int step)
 
 static int handle_action(int action)
 {
+    if (tapping)
+        return tap_action(action) == SYS_USB_CONNECTED ? AL_USB : AL_STAY;
 #ifdef AL_MIDDLE
     if (action == AL_SELECT)    /* choose; with nothing to choose, the queue */
         action = show_queue || (browsing && kind == LYR_SYNCED) ?
@@ -2230,7 +2478,7 @@ static bool update_scroll(int current, long pos, long ticks)
 
     if (nlines == 0)
         return false;
-    if (kind == LYR_PLAIN && !browsing)
+    if (kind == LYR_PLAIN && !browsing && !tapping)
     {
         /* no timing: drift through the text along with the song */
         int range = MAX(0, column_h - VIEW_H * 2 / 3);
@@ -2313,6 +2561,8 @@ static int run(void)
             last_playing = now;
         else if (!finished && TIME_AFTER(now, last_playing + HZ/2))
         {
+            if (tapping)
+                end_tapping();
             finished = true;
             browsing = show_credits = false;
             redraw = true;
@@ -2326,7 +2576,8 @@ static int run(void)
             toast[0] = '\0';
 
         pos = seek_to >= 0 ? seek_to : track.elapsed;
-        current = browsing ? browse_line : kind == LYR_SYNCED ? line_at(pos) : 0;
+        current = browsing ? browse_line : kind == LYR_SYNCED ? line_at(pos) :
+                  tapping ? MIN(tap_line, tap_last(nlines)) : 0;
         card = (card_until || kind < LYR_PLAIN) && !show_credits &&
                !show_queue;
         credit = card || show_credits || show_queue ? SHOW_LYRICS :
@@ -2343,6 +2594,7 @@ static int run(void)
         if (!card && kind == LYR_SYNCED && is_blank(current))
             state = state * 31 + pos / (strength < 256 ? 30 : 100);
         state = state * 31 + credit + 1;
+        state = state * 31 + (tapping ? tap_line + 1 : 0);
         state = state * 31 + (card ? card_note() : 0) + show_credits;
         state = state * 31 + (show_queue ? queue_current() * 512 + queue_at + 1 : 0);
         if (state != last_state || moving || redraw)
@@ -2374,6 +2626,8 @@ static int run(void)
                 {
                     draw_lyrics(current, pos);
                     draw_header(pos);
+                    if (tapping)
+                        draw_tap_help();
                 }
                 draw_footer(pos);
             }

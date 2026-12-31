@@ -20,6 +20,8 @@ and who is playing, right on your Rockbox player. No phone, no internet.
   them next to your songs. After that everything works offline.
 - **Save a moment.** Hold Menu when something gives you goosebumps: the song, time
   and line are written to a text file.
+- **Give something back.** Song without timed lyrics? Tap along on the player, and
+  share the timing with everybody who uses LRCLIB.
 - **Made for albums.** A queue, a title card for each song, and even albums stored
   as one long file are shown song by song.
 
@@ -166,6 +168,34 @@ song by song once it has credits.
 correction in its `.lrc` file. *Keep Screen On* is on by default; turn it off to
 save battery. Chinese, Japanese and Korean lyrics need the Rockbox font package.
 
+## Give something back
+
+The lyrics and credits come from people who typed them in for everybody. You can add
+to them, just by listening.
+
+**Time the lyrics of a song.** Some songs only have lyrics without timing: they drift
+by slowly and no line lights up. To fix one:
+
+1. On the player, open the song in Active Listening, then the settings, and choose
+   **Tap Along**. The song starts from the beginning.
+2. Press **Play** when a line starts (**Select** on players with a middle button).
+   Press **Next** when the singing stops for a while. Made a mistake? **Previous**
+   goes back one line and a few seconds.
+3. After the last line, press the button once more to save. Play the song again: do the
+   lines light up at the right time?
+4. Connect the player to the computer and run `python3 cli/rblyrics share FOLDER`, or
+   just the script as always. It shows each song you timed and asks before it publishes
+   it on [LRCLIB](https://lrclib.net). No account needed, and your name is not sent.
+
+It also works for songs whose timing is wrong all over. The old file is kept as
+`Song.lrc.old`. (If a song is just early or late, use *Lyrics Timing*.)
+
+**Missing or wrong credits?** Add them on [MusicBrainz](https://musicbrainz.org), with
+a free account. The first line of `album.credits` in the album folder has the link to
+the right page. Your change comes along when you run
+`python3 cli/rblyrics credits --force FOLDER` about a month later, or sooner if you
+delete `~/.cache/rblyrics`.
+
 ## If something does not work
 
 - **The script does not find the player**: open the player in your file manager
@@ -188,6 +218,7 @@ save battery. Chinese, Japanese and Korean lyrics need the Rockbox font package.
     python3 cli/rblyrics credits FOLDER            # who plays, sings, wrote, produced...
     python3 cli/rblyrics status  FOLDER            # what each album has
     python3 cli/rblyrics copy    LIBRARY PLAYER    # bring lyrics to albums already there
+    python3 cli/rblyrics share   FOLDER            # publish the lyrics you timed
 
 - `fetch` writes `Song.lrc` (timed) or `Song.txt` (untimed). Lyrics in the song's own
   tags are used too. Options: `--exclude Audiobooks` (skip folders with that name),
