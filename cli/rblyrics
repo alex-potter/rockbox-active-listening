@@ -51,6 +51,12 @@ TIMED_TOLERANCE = 3.0
 PLAIN_TOLERANCE = 15.0
 
 
+NO_FFPROBE = """ffprobe is missing. It reads the song tags and is part of ffmpeg.
+  Windows:        winget install Gyan.FFmpeg     (then open a new terminal)
+  Mac:            brew install ffmpeg
+  Ubuntu, Debian: sudo apt install ffmpeg"""
+
+
 class LookupFailed(Exception):
     """The service could not be reached or gave a bad answer (not: no match)."""
 
@@ -117,7 +123,8 @@ def read_song(path):
     result = subprocess.run(
         ["ffprobe", "-v", "error", "-of", "json", "-show_entries",
          "format=duration:format_tags:stream=codec_type:stream_tags", "-i", str(path)],
-        capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL)
+        capture_output=True, encoding="utf-8", errors="replace",
+        stdin=subprocess.DEVNULL)
     if result.returncode != 0:
         raise ValueError((result.stderr.strip().splitlines() or ["unreadable"])[-1])
     return song_from_probe(path, json.loads(result.stdout))
@@ -934,14 +941,18 @@ NOT_MUSIC = re.compile(r"audio\s*books?|podcasts?|soundscapes?|voice|recordings?
 def find_players():
     """Music folders of connected Rockbox players and cards."""
     found = []
-    for base in ("/run/media/*/*", "/media/*/*", "/media/*", "/mnt/*", "/Volumes/*"):
-        for root in sorted(Path("/").glob(base[1:])):
-            try:
-                if (root / ".rockbox").is_dir():
-                    music = root / "Music"
-                    found.append(music if music.is_dir() else root)
-            except OSError:
-                pass
+    if os.name == "nt":
+        roots = [Path(f"{letter}:/") for letter in "DEFGHIJKLMNOPQRSTUVWXYZ"]
+    else:
+        roots = [root for base in ("run/media/*/*", "media/*/*", "media/*", "mnt/*",
+                                   "Volumes/*") for root in sorted(Path("/").glob(base))]
+    for root in roots:
+        try:
+            if (root / ".rockbox").is_dir():
+                music = root / "Music"
+                found.append(music if music.is_dir() else root)
+        except OSError:
+            pass
     return list(dict.fromkeys(found))
 
 
@@ -1096,10 +1107,12 @@ def main():
                    help="skip folders with this name")
     p.set_defaults(run=copy)
 
+    for stream in (sys.stdout, sys.stderr):     # titles a console cannot show
+        stream.reconfigure(errors="replace")
     args = parser.parse_args()
     if args.command is None:
         if not shutil.which("ffprobe"):
-            parser.error("ffprobe is needed to read song tags (install ffmpeg)")
+            parser.error(NO_FFPROBE)
         try:
             sys.exit(wizard())
         except (KeyboardInterrupt, EOFError):
@@ -1109,7 +1122,7 @@ def main():
         if not path.exists():
             parser.error(f"{path} does not exist")
     if args.command in ("fetch", "credits") and not shutil.which("ffprobe"):
-        parser.error("ffprobe is needed to read song tags (install ffmpeg)")
+        parser.error(NO_FFPROBE)
     sys.exit(args.run(args))
 
 
