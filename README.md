@@ -4,7 +4,7 @@
 and who is playing, right on your Rockbox player. No phone, no internet.
 
 <p align="center">
-  <img src="docs/themes.gif" width="480" alt="Lyrics and credits in six Rockbox themes: AdwaitaPod light and dark, Twist, Themify 2, Spotish and NeonVHS">
+  <img src="docs/themes.gif" width="480" alt="Lyrics and credits of eight songs in eight Rockbox themes: AdwaitaPod light and dark, Spotish, Twist, Interpod, Themify 2, NeonVHS and Twist pink">
 </p>
 
 - **Lyrics, line by line.** They scroll with the music. Turn the wheel to browse,
