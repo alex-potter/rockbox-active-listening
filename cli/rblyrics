@@ -976,7 +976,7 @@ LEANING = re.compile(
     r"however|but|and|also|additionally|in addition|similarly|therefore|meanwhile|then|"
     r"later|afterwards?|furthermore|moreover|instead|included?|included are|despite|"
     r"for (this|example|us|him|her)|here|there|in return|shortly after\w*|of \w+ing|"
-    r"others?|as|while|though|although|once|"
+    r"others?|following (that|this|the)|after (that|this)|how|as|while|though|although|once|"
     r"the (image|name|latter|former|other|two|three|video|pair|duo|trio|result|process))\b", re.I)
 FILLED = re.compile(r"(subsequently|eventually|ultimately|initially|reportedly|apparently|"
                     r"notably|in fact|at the time),? ", re.I)
@@ -1029,9 +1029,9 @@ ARTIST = re.compile(r"\b(bands?|musicians?|singers?|songwriters?|rappers?|duo|tr
                     r"guitarist|pianist|collective)\b", re.I)
 
 
-def find_artist(name, albums):
-    """Title of the article about an artist. Names are often shared, so it has to
-    mention one of the albums."""
+def find_artist(name, albums, kind=ARTIST):
+    """Title of the article about an artist, or about somebody else who worked on an
+    album. Names are often shared, so it has to mention one of `albums` (or bands)."""
     name = re.sub(r"[#<>\[\]|{}_]", " ", name).strip()
     if not name or simplify(name) in ("various artists", "various", "unknown artist"):
         return None
@@ -1039,7 +1039,7 @@ def find_artist(name, albums):
                                    f"{name} (rapper)", f"{name} (group)", name]),
                   prop="description")
     pages = [page for page in result.get("pages", []) if not page.get("missing")
-             and ARTIST.search(page.get("description", ""))]
+             and kind.search(page.get("description", ""))]
     for page in sorted(pages, key=lambda page: "(" not in page["title"]):
         text = f" {simplify(article_text(page['title']))} "
         if any(f" {simplify(album)} " in text for album in albums if simplify(album)):
@@ -1051,19 +1051,69 @@ NAMED = re.compile(r"\b(named (after|for)|name (came|comes|was|is) |band's name|
                    r"took (the|their) name|(formed|founded) (in|by|when)|met (at|in|while))", re.I)
 
 
+CREW = re.compile(ARTIST.pattern[:-3] + r"|engineers?|recording studios?|studios?)\b", re.I)
+
+
+def people_stories(sections, band, sources):
+    """Sentences about the producer, engineer and studio of an album that have to do
+    with this band, or else the best one about them."""
+    names = Counter(name for section in sections for role, names in re.findall(
+        r"^(produced by|recorded by|recorded at)\t(.*)$", section, re.M)
+        for name in ([names.split(",")[0]] if role == "recorded at" else names.split(", ")))
+    about, found, used = re.compile(rf"\b{re.escape(simplify(band))}\b"), [], []
+    for name, _ in names.most_common(4):
+        if simplify(name) == simplify(band):
+            continue
+        article = find_artist(name, [band], CREW)
+        if not article:
+            continue
+        told = [(score, sentence) for score, sentence in tell(article, sources)
+                if not NAMELESS.search(sentence)]
+        near = [(score + 1, sentence) for score, sentence in told
+                if about.search(simplify(sentence))]
+        named = [item for item in told if simplify(name).split()[-1] in simplify(item[1]).split()]
+        chosen = (sorted(near, key=lambda item: -item[0])
+                  or sorted(named, key=lambda item: -item[0])[:1])[:3]
+        if chosen:
+            found += chosen
+            used.append(article)
+    return found, used
+
+
+def instrument_passage(instrument, sources={}):
+    """(heading, [paragraph]) saying what an instrument is, or None."""
+    if instrument not in sources:
+        sources[instrument] = None
+        pages = wiki(titles=instrument, prop="description").get("pages", [])
+        if pages and re.search(r"\b(instruments?|synthesi[sz]ers?|keyboard|idiophone|"
+                               r"chordophone|aerophone|lute|drum|flute)\b",
+                               pages[0].get("description", ""), re.I):
+            lead = paragraphs(article_text(pages[0]["title"]).split("\n== ")[0])
+            if lead:
+                sources[instrument] = (pages[0]["title"], passage(lead, 0))
+    return sources[instrument]
+
+
 def artist_stories(article, album, sources):
     """Sentences about an artist that belong to this album: from paragraphs that
     mention it, and how the band and its name came about."""
     about = re.compile(rf"\b{re.escape(simplify(album))}\b")
     found = []
     for score, sentence in tell(article, sources, least=0.5):
+        if NAMELESS.search(sentence):
+            continue
         if about.search(simplify(sentence)):
             found.append((score + 2, sentence))
         elif NAMED.search(sentence):
             found.append((score + 1, sentence))
         elif about.search(simplify(" ".join(sources[sentence][1][:1]))):
             found.append((score, sentence))
-    return found
+    told = {sentence for _, sentence in found}
+    rest = [(1.5, sentence) for score, sentence in tell(article, sources)
+            if sentence not in told and not NAMELESS.search(sentence)]
+    # a different part of the article for every album
+    turn = int(hashlib.sha256(album.encode()).hexdigest(), 16) % max(1, len(rest))
+    return sorted(found, key=lambda item: -item[0]) + rest[turn:] + rest[:turn]
 
 
 def article_text(article):
@@ -1117,8 +1167,12 @@ def passage(blocks, number):
     return kept
 
 
+# "( VY-\u0259-l\u0259n-CHEL-oh, Italian: [vjolon\u02c8t\u0283\u025bllo])": players have no letters for it
+SPOKEN = re.compile(r"\s*\((?=[^()]*(?:[\u0250-\u02ff]|pronunciation|pronounced|[A-Z]{2,}-[a-z]))[^()]*\)")
+
+
 def paragraphs(text):
-    return [" ".join(line.split()) for line in text.split("\n") if line.strip()]
+    return [" ".join(SPOKEN.sub("", line).split()) for line in text.split("\n") if line.strip()]
 
 
 def outcomes(article, album, sources=None):
@@ -1141,6 +1195,21 @@ def outcomes(article, album, sources=None):
     return chosen
 
 
+# In an article about an album or a band, "the song" is one we cannot tell
+NAMELESS = re.compile(r"\b(the|this|that) (song|track|recording|remix|single|video|demo|version|"
+                      r"tune|lyrics?|riff|solo|chorus|verses?|cover)\b", re.I)
+
+
+def own_words(block):
+    """The sentences of a paragraph, without those from the middle of a long quote,
+    which do not say who is speaking."""
+    before = 0
+    for sentence in sentences(block):
+        if before % 2 == 0:
+            yield sentence
+        before += len(re.findall(r'["\u201c\u201d]', sentence))
+
+
 def tell(article, sources, least=2):
     """[(score, sentence)] in the order of the article: what is worth reading.
     `sources` gets {sentence: (heading, [paragraphs])}."""
@@ -1155,7 +1224,7 @@ def tell(article, sources, least=2):
             continue
         blocks = paragraphs(block)
         for number, sentence in [(n, sentence) for n, text in enumerate(blocks)
-                                 for sentence in sentences(text)]:
+                                 for sentence in own_words(text)]:
             sentence = FILLED.sub("", sentence, count=1) if FILLED.match(sentence) else sentence
             sentence = sentence[:1].upper() + sentence[1:]
             if not 50 <= len(sentence) <= 220 or sentence[-1] not in ".!?" or \
@@ -1173,7 +1242,7 @@ def tell(article, sources, least=2):
     return found
 
 
-def album_stories(songs, originals):
+def album_stories(songs, originals, sections=()):
     """([stories] per song, [what became of the album], [articles used], sources).
     `originals`: {song index: first artist}. No story is told twice."""
     first = songs[0]
@@ -1211,7 +1280,7 @@ def album_stories(songs, originals):
             for i in sorted(about, key=lambda i: len(chosen[i])) if score >= 1 else ():
                 if len(chosen[i]) < STORIES and new(sentence):
                     chosen[i].append(sentence)
-            if not about:
+            if not about and not NAMELESS.search(sentence):
                 general.append((score, sentence))
         general.sort(key=lambda item: -item[0])
     else:
@@ -1219,8 +1288,10 @@ def album_stories(songs, originals):
     artist = find_artist(band, [album_title(first.album)])
     if artist:
         articles["artist"] = artist
-        general += sorted(artist_stories(artist, album_title(first.album), sources),
-                          key=lambda item: -item[0])
+        general += artist_stories(artist, album_title(first.album), sources)
+    crew, used = people_stories(sections, band, sources)
+    general = crew + general
+    articles.update({title: title for title in used})
     # the rest is about the album or the band: to the songs with the least to tell
     for score, sentence in sorted(general, key=lambda item: item[0] < 2):
         i = min(range(len(songs)), key=lambda i: len(chosen[i]))
@@ -1306,12 +1377,18 @@ def with_stories(text, entries, whole=None):
         original = re.search(r"^originally by\t(.*?)(, \d{4})?$", section, re.M)
         if original:
             originals[i] = original[1]
-    stories, after, articles, sources = album_stories(songs, originals)
+    stories, after, articles, sources = album_stories(songs, originals, sections[1:])
     facts = album_facts(sections[1:])
     if facts and len(entries) > 2:
         sections[1] += f"before\t{facts}\n"
     for i, told in enumerate(things_to_hear(sections[1:], songs)):
-        sections[i + 1] += "".join(f"listen\t{line}\n" for line in told)
+        for line in told:
+            instrument = re.match(r"Listen for the ([^:]+):", line)
+            about = instrument and whole is not None and instrument_passage(instrument[1])
+            if about:       # the third field says that there is more to read
+                articles = sorted({*articles, about[0]})
+                whole.append("\t".join([line, about[0], *about[1]]) + "\n")
+            sections[i + 1] += f"listen\t{line}" + ("\t+" if about else "") + "\n"
     for i, told in enumerate(stories):
         sections[i + 1] += "".join(f"story\t{sentence}\n" for sentence in told)
     if len(entries) > 2:

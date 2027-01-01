@@ -339,6 +339,37 @@ class Stories(unittest.TestCase):
             self.assertIn('link\tPat also produced "Second" by Two.\t../../Two/Second/01 A.flac\tSecond\tTwo\n',
                           Path(root, "One", "First", rb.CREDITS_FILE).read_text())
 
+    def test_no_loose_quotes(self):
+        self.assertEqual(list(rb.own_words('Ann said "We did it at night. It was cold," she said. Then they left.')),
+                         ['Ann said "We did it at night.', 'Then they left.'])
+
+    def test_people_must_have_worked_with_the_band(self):
+        texts = {"Pat Smith": "Pat.\n\n== Career ==\nPat Smith refused to record Band in a studio and "
+                              "used a kitchen instead.\nSmith was accidentally named after a dream.",
+                 "Sam Jones": "Sam.\n\n== Career ==\nSam Jones wrote a novel about a secret dream."}
+        def wiki(titles="", prop="", **_):
+            if prop == "description":
+                return {"pages": [{"title": t, "description": "Welsh record producer"}
+                                  for t in titles.split("|") if t in texts]}
+            return {"pages": [{"extract": texts[titles]}]}
+        with mock.patch.object(rb, "wiki", side_effect=wiki):
+            found, used = rb.people_stories(["produced by\tPat Smith, Sam Jones\n"], "Band", {})
+        self.assertEqual(used, ["Pat Smith"])
+        self.assertEqual([sentence for _, sentence in found],
+                         ["Pat Smith refused to record Band in a studio and used a kitchen instead."])
+
+    def test_instrument(self):
+        pages = {"pages": [{"title": "Cello", "description": "Bowed string instrument",
+                            "extract": "The cello is big.\n\n== History ==\nOld."}]}
+        with mock.patch.object(rb, "wiki", return_value=pages):
+            self.assertEqual(rb.instrument_passage("cello", {}), ("Cello", ["The cello is big."]))
+        with mock.patch.object(rb, "wiki", return_value={"pages": [{"title": "Saw"}]}):
+            self.assertIsNone(rb.instrument_passage("saw", {}))
+
+    def test_no_phonetic_spelling(self):
+        self.assertEqual(rb.paragraphs("The cello ( VY-\u0259-l\u0259n, Italian: [t\u0283\u025bllo]) is low (or not).\n\nB"),
+                         ["The cello is low (or not).", "B"])
+
     def test_passage(self):
         self.assertEqual(rb.passage(["a" * 500, "b"], 0), ["a" * 500])
         self.assertEqual(rb.passage(["x", "short", "next"], 1), ["short", "next"])

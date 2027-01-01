@@ -1750,9 +1750,12 @@ static void draw_cover(int strength, int dots_y)
     }
 }
 
-/* Whether the whole story can be opened: not for facts from the credits */
+/* Whether there is more to read: the whole story, or what an instrument is */
 static bool can_open(int i)
 {
+    /* what a "listen" line has in the third field says that there is more */
+    if (i >= 0 && credits.whole && !rb->strcmp(credit_role(i), "listen"))
+        return credits.line[i].place >= 0;
     return i >= 0 && credits.whole && (!rb->strcmp(credit_role(i), "story") ||
                                        !rb->strcmp(credit_role(i), "after"));
 }
@@ -1787,7 +1790,8 @@ static void draw_break(int credit, int strength, int progress)
     int top = VIEW_Y;
     struct cover *cover = NULL;
 
-    if (credit >= 0 && credits.line[credit].place >= 0 && LCD_HEIGHT >= 200)
+    if (credit >= 0 && credits.line[credit].place >= 0 && LCD_HEIGHT >= 200 &&
+        !rb->strcmp(credit_role(credit), "link"))
         cover = get_cover(credits.buf + credits.line[credit].place, true);
     if (cover)      /* the other album that it is about */
     {
