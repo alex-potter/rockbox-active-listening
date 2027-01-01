@@ -1710,12 +1710,12 @@ def stretches(lyrics, length):
     return starts
 
 
-def differences(lyrics, heard, start):
+def differences(lyrics, heard, start, length=STRETCH):
     """How much later each word is heard than the lyrics say, for one stretch."""
     near, last = [], 0.0
     for at, token in lyrics:
         last = at if at is not None else last
-        if start - 6 <= last <= start + STRETCH + 6:
+        if start - 6 <= last <= start + length + 6:
             near.append((at, token))
     found = []
     matcher = difflib.SequenceMatcher(None, [token for _, token in near],
@@ -1754,10 +1754,10 @@ def measure(model, path, lyrics, length):
     return judge(parts)
 
 
-def listen(model, path, start):
+def listen(model, path, start, length=STRETCH):
     """[(seconds, word)] as sung in one stretch of a song."""
     audio = subprocess.run(
-        ["ffmpeg", "-v", "error", "-ss", f"{start:.3f}", "-t", str(STRETCH), "-i", str(path),
+        ["ffmpeg", "-v", "error", "-ss", f"{start:.3f}", "-t", str(length), "-i", str(path),
          "-vn", "-ac", "1", "-ar", "16000", "-f", "s16le", "-"],
         capture_output=True, stdin=subprocess.DEVNULL)
     if audio.returncode != 0 or not audio.stdout:
@@ -1768,6 +1768,17 @@ def listen(model, path, start):
                                    condition_on_previous_text=False)
     return [(start + word.start, token) for segment in segments for word in segment.words or ()
             for token in simplify(word.word).split()]
+
+
+def confirmed(later, parts):
+    """Whether the whole song agrees. In a short stretch, a line that is sung again
+    and again can be taken for the next one."""
+    parts = [d + HEARD_EARLY for d in parts]
+    if len(parts) < 8:
+        return False
+    middle = statistics.median(parts)
+    return abs(middle) >= WORTH_MOVING and abs(middle - later) < 0.5 and \
+        sum(abs(d - middle) < 0.4 for d in parts) >= 0.6 * len(parts)
 
 
 def with_offset(text, later):
@@ -1812,8 +1823,11 @@ def sync(args):
             elif abs(later) < WORTH_MOVING:
                 result = "fine"
             else:
-                result = "moved"
-            note = "" if later is None else f"{later:+.2f} s"
+                length = song.duration
+                heard = listen(model, path, 0, length)
+                result = "moved" if confirmed(
+                    later, differences(lyrics, heard, 0, length)) else "unclear"
+            note = "" if result == "unclear" else f"{later:+.2f} s"
             if result != "unclear" and not args.dry_run:
                 if result == "moved":
                     text = with_offset(text, later)

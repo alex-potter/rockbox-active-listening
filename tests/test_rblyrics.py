@@ -429,7 +429,7 @@ class Stories(unittest.TestCase):
 
 class Sync(unittest.TestCase):
     LINES = ["alpha beta gamma", "delta epsilon zeta", "eta theta iota", "kappa lambda mu",
-             "nu xi omicron", "pi rho sigma"]
+             "nu xi omicron", "pi rho sigma", "one two three", "four five six", "seven eight nine"]
 
     def lyrics(self):
         return "".join(f"[00:{10 + 4 * i:02}.00]<00:{10 + 4 * i:02}.00>{line}\n"
@@ -455,6 +455,13 @@ class Sync(unittest.TestCase):
         self.assertIsNone(rb.judge([rb.differences(words, [(11, "other"), (12, "words")], 5)]))
         self.assertIsNone(rb.judge([[0.0, 0.1, 0.0], [1.5, 1.4, 1.5]]))     # drifting apart
         self.assertIsNone(rb.judge([[0.0, 2.0, 4.0, 6.0, 8.0, 9.0]]))
+
+    def test_the_whole_song_must_agree(self):
+        late = [-1.2 - rb.HEARD_EARLY] * 8
+        self.assertTrue(rb.confirmed(-1.2, late))
+        self.assertFalse(rb.confirmed(-1.2, late[:7]))          # too few lines
+        self.assertFalse(rb.confirmed(7.7, late))               # a chorus mistaken for another
+        self.assertFalse(rb.confirmed(-1.2, late[:4] + [0.0, 3.0, 5.0, 9.0]))
 
     def test_offset(self):
         self.assertEqual(rb.with_offset("[00:01.00]a\n", -1.1), "[offset:1100]\n[00:01.00]a\n")
