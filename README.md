@@ -252,7 +252,7 @@ delete `~/.cache/rblyrics`.
   `--force`.
 - `sync` is for lyrics that run early or late because they were timed to another
   edition of the album. It listens to a few short parts of each song, compares the words
-  with the lyrics, and if all lines are off by the same time, it puts that in the
+  with the lyrics, and if all lines are off by the same 0.7 seconds or more, it puts that in the
   `[offset:]` tag of the `.lrc` file. Songs it is not sure about stay as they are.
   This is the only part that uses AI: [faster-whisper](https://github.com/SYSTRAN/faster-whisper),
   a speech recogniser that runs on your own computer and sends nothing anywhere. It is

@@ -1675,8 +1675,9 @@ The first time it downloads a speech model of about 500 MB."""
 SYNCED = "[re:synced]"          # sync has listened to this one
 OFFSET = re.compile(r"^\[offset:\s*([+-]?\d+)\s*\]\n?", re.M | re.I)
 STRETCH = 28                    # seconds to listen to at a time
-HEARD_EARLY = 0.2               # the recogniser hears words begin this much too soon
-WORTH_MOVING = 0.4              # smaller differences may be the recogniser's
+# Measured on lyrics that are right: words are heard 0 to 0.6 s too soon
+HEARD_EARLY = 0.3
+WORTH_MOVING = 0.7              # smaller differences may be the recogniser's
 
 
 def lyric_words(text):
