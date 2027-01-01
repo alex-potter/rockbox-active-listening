@@ -289,6 +289,68 @@ class Stories(unittest.TestCase):
         for wrong in ("noise", "brother", "charts", "critic"):
             self.assertNotIn(wrong, everything)
 
+    def test_whole_stories(self):
+        entries = [(0, "a", song(title="Song")), (0, "b", song(title="Song (Live)"))]
+        with mock.patch.object(rb, "wiki", side_effect=self.wiki):
+            whole = []
+            text = rb.with_stories("", entries, whole)
+        told = [line[6:] for line in text.splitlines() if line.startswith("story\t")]
+        self.assertGreater(len(told), 1)
+        self.assertEqual(len(told), len(set(told)))         # two takes, no story twice
+        self.assertEqual([line.split("\t")[0] for line in whole], told)
+        for line in whole:
+            sentence, heading, *blocks = line.rstrip("\n").split("\t")
+            self.assertIn(": ", heading)
+            self.assertIn(sentence[1:], " ".join(blocks))
+
+    def test_things_to_hear(self):
+        usual = "guitar, lead vocals\tAnn\nproduced by\tPat\n"
+        sections = [usual, usual + "cello\tKay\n", usual, usual, usual,
+                    "guitar\tAnn\nproduced by\tSam\noriginally by\tThe Others, 1970\n"]
+        songs = [song(duration=200.0) for _ in sections]
+        songs[3].duration = 425.0
+        told = rb.things_to_hear(sections, songs)
+        self.assertEqual(told[0], [])
+        self.assertEqual(told[1], ["Listen for the cello: Kay. No other song on the album has it."])
+        self.assertEqual(told[3], ["The longest song on the album: 7:05 minutes."])
+        self.assertEqual(told[5], ["A cover of The Others, 1970. Listen for what they changed.",
+                                   "Produced by Sam, unlike most of the album."])
+
+    def test_artist_must_have_made_the_album(self):
+        def wiki(titles="", prop="", **_):
+            if prop == "description":
+                return {"pages": [{"title": "Air (band)", "description": "French music duo"},
+                                  {"title": "Air", "description": "Mixture of gases"}]}
+            return {"pages": [{"extract": "Air made Moon Safari."}]}
+        with mock.patch.object(rb, "wiki", side_effect=wiki):
+            self.assertEqual(rb.find_artist("Air", ["Moon Safari"]), "Air (band)")
+            self.assertIsNone(rb.find_artist("Air", ["Another Album"]))
+            self.assertIsNone(rb.find_artist("Various Artists", ["Moon Safari"]))
+
+    def test_link_names_a_song_for_its_cover(self):
+        with tempfile.TemporaryDirectory() as root:
+            for who, album in (("One", "First"), ("Two", "Second")):
+                folder = Path(root, who, album)
+                folder.mkdir(parents=True)
+                Path(folder, "01 A.flac").touch()
+                Path(folder, rb.CREDITS_FILE).write_text(
+                    f"# top\n[0|01 A]\n@title\tA\n@artist\t{who}\n@album\t{album}\nproduced by\tPat\n")
+            self.assertEqual(rb.connect([Path(root, "One", "First"), Path(root, "Two", "Second")]), 2)
+            self.assertIn('link\tPat also produced "Second" by Two.\t../../Two/Second/01 A.flac\tSecond\tTwo\n',
+                          Path(root, "One", "First", rb.CREDITS_FILE).read_text())
+
+    def test_passage(self):
+        self.assertEqual(rb.passage(["a" * 500, "b"], 0), ["a" * 500])
+        self.assertEqual(rb.passage(["x", "short", "next"], 1), ["short", "next"])
+        long = rb.passage(["One sentence here. " * 400], 0)[0]
+        self.assertTrue(len(long) <= rb.LONGEST and long.endswith("here."))
+
+    def test_same_story(self):
+        self.assertTrue(rb.same_story("The drums were recorded in a kitchen.",
+                                      "Drums were recorded separately in the kitchen."))
+        self.assertFalse(rb.same_story("The drums were recorded in a kitchen.",
+                                       "The singer wrote the words in a van."))
+
     def test_what_became_of_an_album(self):
         text = ("Album is the first album by Band. It reached number one in the charts of Wales. It has sold "
                 "two million copies worldwide. He won a prize for the cover of the album. "
@@ -332,6 +394,65 @@ class Stories(unittest.TestCase):
     def test_nothing_known(self):
         with mock.patch.object(rb, "wiki", return_value={}):
             self.assertEqual(rb.with_stories("", [(0, "a", song())]), "")
+
+
+class Sync(unittest.TestCase):
+    LINES = ["alpha beta gamma", "delta epsilon zeta", "eta theta iota", "kappa lambda mu",
+             "nu xi omicron", "pi rho sigma"]
+
+    def lyrics(self):
+        return "".join(f"[00:{10 + 4 * i:02}.00]<00:{10 + 4 * i:02}.00>{line}\n"
+                       for i, line in enumerate(self.LINES))
+
+    def heard(self, later):
+        return [(10 + 4 * i + n * 0.5 + later - rb.HEARD_EARLY, word)
+                for i, line in enumerate(self.LINES) for n, word in enumerate(line.split())]
+
+    def test_only_the_start_of_a_line_has_a_time(self):
+        self.assertEqual(rb.lyric_words("[00:05.00]<00:05.00>Two <00:06.00>words\n"
+                                        "[re:x]\n[00:01.00][00:09.00]Hey!\n[00:10.00]\n"),
+                         [(1, "hey"), (5, "two"), (None, "words"), (9, "hey")])
+
+    def test_late_lyrics(self):
+        words = rb.lyric_words(self.lyrics())
+        for later in (-1.2, 0, 0.9):
+            found = rb.judge([rb.differences(words, self.heard(later), 5)])
+            self.assertAlmostEqual(found, later)
+
+    def test_unclear(self):
+        words = rb.lyric_words(self.lyrics())
+        self.assertIsNone(rb.judge([rb.differences(words, [(11, "other"), (12, "words")], 5)]))
+        self.assertIsNone(rb.judge([[0.0, 0.1, 0.0], [1.5, 1.4, 1.5]]))     # drifting apart
+        self.assertIsNone(rb.judge([[0.0, 2.0, 4.0, 6.0, 8.0, 9.0]]))
+
+    def test_offset(self):
+        self.assertEqual(rb.with_offset("[00:01.00]a\n", -1.1), "[offset:1100]\n[00:01.00]a\n")
+        self.assertEqual(rb.with_offset("[re:x]\n[offset:+500]\n[00:01.00]a\n", 0.5),
+                         "[re:x]\n[00:01.00]a\n")
+
+    def test_files(self):
+        with tempfile.TemporaryDirectory() as root:
+            for name, text in (("late", self.lyrics()), ("mine", rb.TAPPED + "\n" + self.lyrics())):
+                Path(root, name + ".flac").touch()
+                Path(root, name + ".lrc").write_text(text)
+            args = argparse.Namespace(paths=[Path(root)], exclude=[], dry_run=False, force=False,
+                                      model="", device="cpu", threads=0)
+            whisper = mock.Mock()
+            with mock.patch.dict(sys.modules, faster_whisper=whisper), \
+                    mock.patch.object(rb, "listen", return_value=self.heard(-1.2)) as listen, \
+                    mock.patch.object(rb, "read_song", return_value=song(duration=40.0)), \
+                    mock.patch("builtins.print"):
+                rb.sync(args)
+                late = Path(root, "late.lrc").read_text()
+                self.assertEqual(late, "[re:synced]\n[offset:1200]\n" + self.lyrics())
+                self.assertEqual(Path(root, "mine.lrc").read_text(), rb.TAPPED + "\n" + self.lyrics())
+                calls = listen.call_count
+                rb.sync(args)           # done before: nothing to do
+                self.assertEqual(listen.call_count, calls)
+                args.force = True       # and it takes the offset into account
+                with mock.patch.object(rb, "differences", return_value=[-rb.HEARD_EARLY] * 6):
+                    rb.sync(args)
+                self.assertEqual(Path(root, "late.lrc").read_text(), late)
 
 
 class CueSheets(unittest.TestCase):

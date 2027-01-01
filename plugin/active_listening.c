@@ -21,6 +21,7 @@
 #define PLUGIN_NAME  "active_listening.rock"
 #define PLUGIN_PATH  PLUGIN_APPS_DIR "/" PLUGIN_NAME
 #define MOMENTS_FILE "/listening-moments.txt"
+#define SEEN_FILE    PLUGIN_APPS_DIR "/active_listening.seen"
 
 #if PLUGIN_BUFFER_SIZE >= 0x100000
 #define MAX_RAW      (256*1024)  /* a whole album with word timing fits */
@@ -34,6 +35,16 @@
 #define MAX_LINES    1600
 #define MAX_ROWS     3200
 #define MAX_ROW_LEN  200
+#define MAX_STORY    4096    /* the paragraphs around a sentence */
+#define MAX_STORY_ROWS 320
+#define MAX_SEEN     256     /* notes to remember, so as not to repeat them */
+#define MAX_NEXT     12      /* albums to go on with after the last song */
+#if PLUGIN_BUFFER_SIZE >= 0x100000
+#define MAX_COVERS   5       /* covers of other albums kept in memory */
+#else
+#define MAX_COVERS   3
+#endif
+#define COVER_SIZE   (LCD_HEIGHT >= 200 ? 112 : 64)
 
 #define MARGIN       (LCD_WIDTH >= 300 ? 16 : 10)
 #define HEADER_H     (LCD_HEIGHT >= 200 ? 30 : 22)
@@ -47,8 +58,11 @@
 #define CARD_TICKS   (4*HZ)
 #define BROWSE_TICKS (6*HZ)
 #define TOAST_TICKS  (2*HZ)
+#define TWICE_TICKS  (HZ*2/5)    /* for pressing a button twice */
+#define GRACE_TICKS  (4*HZ)     /* a story can still be opened after it went */
 #define VOLUME_TICKS (4*HZ)
 #define NOTE_MS      3500    /* how long each credit shows */
+#define NEXT_MS      7000    /* each album to go on with */
 #define LISTEN_CARD_MS 10000 /* the title card of a song without lyrics */
 #define BREAK_IN_MS  600     /* the credits fill the screen this long into */
 #define BREAK_OUT_MS 2000    /* a break, and make way before the singing */
@@ -132,6 +146,13 @@ static const struct button_mapping al_buttons[] = {
 #ifndef AL_MIDDLE
 #define AL_BACK_BUTTON  BUTTON_BACK
 #define AL_PLAY_BUTTON  BUTTON_PLAY
+#endif
+
+/* Pressed twice, it opens the story on the screen */
+#ifdef AL_MIDDLE
+#define AL_MAIN         AL_SELECT
+#else
+#define AL_MAIN         ACTION_WPS_PLAY
 #endif
 
 static const struct button_mapping tap_buttons[] = {
@@ -232,11 +253,16 @@ static struct {
 static bool show_credits;       /* the credits page is open */
 static int  credits_scroll, credits_height;
 static bool show_queue;         /* the list of songs is open */
+static bool reading;            /* a whole story is open */
+static int  story_scroll, story_height;
+static int  open_note = -1;     /* story that the main button opens, or -1 */
+static long open_until;         /* tick */
+static long pressed_at;         /* tick of a first press; 0 = none */
 static int  queue_at;           /* selected song, counted from 0 */
 static bool queue_loading;      /* some titles still have to be read */
 static bool finished;           /* playback ran out while we were watching */
 static long finished_since;     /* tick */
-static long card_since;         /* tick the song started at */
+static int  next_at = -1;       /* album chosen with the wheel after that, or -1 */
 static long card_until;         /* tick; 0 = no title card */
 static bool browsing;
 static int  browse_line;
@@ -674,13 +700,16 @@ static void save_offset(void)
 static struct {
     char buf[8 * 1024];
     int  used;
-    struct { short role, names; } line[MAX_CREDITS];
+    struct { short role, names, place; bool old; } line[MAX_CREDITS];
     int  nlines;
     char title[128], artist[128], album[128], year[8], label[64];
     int  part, parts;           /* song within a whole-album file */
     long start, next;           /* ms where this part starts and ends */
     struct { long start; char title[72]; } song[MAX_PARTS];
+    bool whole;                 /* there is a file with the whole stories */
 } credits;
+
+static void find_old_notes(void);
 
 /* MusicBrainz writes U+2010 for a hyphen, which many fonts do not have */
 static void plain_hyphens(char *s)
@@ -720,6 +749,7 @@ static void load_credits(long elapsed)
 
     rb->memset(&credits, 0, sizeof(credits));
     credits.next = -1;
+    open_note = -1;
     rb->strlcpy(path, track.path, sizeof(path));
     p = rb->strrchr(path, '/');
     if (!p)
@@ -784,6 +814,10 @@ static void load_credits(long elapsed)
             else if (line[0] != '@' && credits.nlines < MAX_CREDITS &&
                      credits.used < (int)sizeof(credits.buf) - 256)
             {
+                char *place = rb->strchr(p, '\t');     /* of another album */
+                if (place)
+                    *place++ = '\0';
+                credits.line[credits.nlines].place = place ? keep_credit_text(place) : -1;
                 credits.line[credits.nlines].role = keep_credit_text(line);
                 credits.line[credits.nlines].names = keep_credit_text(p);
                 credits.nlines++;
@@ -791,6 +825,9 @@ static void load_credits(long elapsed)
         }
     }
     rb->close(fd);
+    rb->strcpy(rb->strrchr(path, '/') + 1, "album.stories");    /* as long */
+    credits.whole = rb->file_exists(path);
+    find_old_notes();
 
     if (credits.parts > 1 && credits.title[0])
     {
@@ -822,6 +859,7 @@ static const char *story_label(int i)
     static const char * const kinds[][2] = {
         { "story",  "from Wikipedia" },
         { "link",   "in your library" },
+        { "listen", "listen for this" },
         { "before", "about the album" },
         { "after",  LCD_WIDTH >= 220 ? "what happened next (Wikipedia)" :
                                        "next (Wikipedia)" },
@@ -848,42 +886,125 @@ static int nth_after(int n)
     return -1;
 }
 
+/* ---- what the listener has read already ------------------------------- */
+
+/* A note belongs to the song it was shown in first: it stays there when that
+ * song is played again, and other songs leave it out. */
+static struct {
+    uint32_t magic, next;
+    struct { uint32_t note, song; } at[MAX_SEEN];
+} seen;
+static bool seen_changed;
+#define SEEN_MAGIC 0x414c5331
+
+static uint32_t hash_text(uint32_t hash, const char *s)
+{
+    while (*s)
+        hash = hash * 33 + (unsigned char)*s++;
+    return hash * 33;
+}
+
+static uint32_t song_hash(void)
+{
+    return hash_text(5381 + credits.part, track.path);
+}
+
+/* A story is the same anywhere; "drums: Ann" only within an album */
+static uint32_t note_hash(int i)
+{
+    uint32_t hash = hash_text(5381, credit_names(i));
+    return is_story(i) ? hash :
+           hash_text(hash_text(hash, credit_role(i)), track.album);
+}
+
+static int find_seen(uint32_t note)
+{
+    int i;
+    for (i = 0; i < MAX_SEEN; i++)
+        if (seen.at[i].note == note && seen.at[i].song)
+            return i;
+    return -1;
+}
+
+static void find_old_notes(void)
+{
+    uint32_t song = song_hash();
+    int i;
+    for (i = 0; i < credits.nlines; i++)
+    {
+        int at = find_seen(note_hash(i));
+        credits.line[i].old = at >= 0 && seen.at[at].song != song;
+    }
+}
+
+static void mark_seen(int i)
+{
+    uint32_t note = note_hash(i);
+    if (find_seen(note) >= 0)
+        return;
+    seen.at[seen.next % MAX_SEEN].note = note;
+    seen.at[seen.next % MAX_SEEN].song = song_hash();
+    seen.next = (seen.next + 1) % MAX_SEEN;
+    seen_changed = true;
+}
+
+static void load_seen(void)
+{
+    int fd = rb->open(SEEN_FILE, O_RDONLY);
+    if (fd >= 0)
+    {
+        if (rb->read(fd, &seen, sizeof(seen)) != sizeof(seen) ||
+            seen.magic != SEEN_MAGIC)
+            rb->memset(&seen, 0, sizeof(seen));
+        rb->close(fd);
+    }
+    seen.magic = SEEN_MAGIC;
+}
+
+static void save_seen(void)
+{
+    int fd;
+    if (!seen_changed)
+        return;
+    seen_changed = false;
+    fd = rb->open(SEEN_FILE, O_WRONLY|O_CREAT|O_TRUNC, 0666);
+    if (fd < 0)
+        return;
+    rb->write(fd, &seen, sizeof(seen));
+    rb->close(fd);
+}
+
+/* Whether line i can be shown in the breaks */
+static bool for_breaks(int i, bool stories)
+{
+    if (!credit_role(i)[0] || is_story(i) != stories || credits.line[i].old)
+        return false;
+    /* what became of the album comes after the last song, unless the queue
+     * goes on and that screen never comes */
+    return rb->strcmp(credit_role(i), "after") ||
+           rb->playlist_get_display_index() < rb->playlist_amount();
+}
+
 static int count_credits(bool stories)
 {
     int i, count = 0;
     if (cfg_show == BREAKS_NONE || (stories && cfg_show == BREAKS_CREDITS))
         return 0;
     for (i = 0; i < credits.nlines; i++)
-        count += credit_role(i)[0] && is_story(i) == stories;
+        count += for_breaks(i, stories);
     return count;
 }
 
-/* The n-th story, or credit that has a role; -1 if there are not that many */
+/* The n-th story or credit for the breaks; -1 if there are not that many */
 static int nth_of(int n, bool stories)
 {
     int i;
-    if (n >= count_credits(stories))
+    if (cfg_show == BREAKS_NONE || (stories && cfg_show == BREAKS_CREDITS))
         return -1;
     for (i = 0; i < credits.nlines; i++)
-        if (credit_role(i)[0] && is_story(i) == stories && n-- == 0)
+        if (for_breaks(i, stories) && n-- == 0)
             return i;
     return -1;
-}
-
-/* The n-th credit, going round; -1 if there are none */
-static int nth_credit(int n)
-{
-    int count = count_credits(false);
-    return count ? nth_of(n % count, false) : -1;
-}
-
-/* The same as "role: names"; false if there are none */
-static bool credit_note(int n, char *buf, size_t size)
-{
-    int i = nth_credit(n);
-    if (i >= 0)
-        rb->snprintf(buf, size, "%s: %s", credit_role(i), credit_names(i));
-    return i >= 0;
 }
 
 /* ======================================================================
@@ -935,11 +1056,38 @@ static void tint_from_art(void)
     tint.b = tint.b * 110 / peak;
 }
 
-static void load_art(struct mp3entry *id3)
+/* Decode the cover of a song into work_buf, to fit the size set in `bm` */
+static int decode_cover(struct mp3entry *id3, struct bitmap *bm)
 {
     const int format = FORMAT_NATIVE|FORMAT_RESIZE|FORMAT_KEEP_ASPECT|
                        FORMAT_DITHER;
-    char path[MAX_PATH], key[sizeof(art_key)], *slash;
+    char path[MAX_PATH];
+    int ret = 0;
+
+    if (rb->search_albumart_files(id3, "", path, sizeof(path)))
+    {
+        const char *ext = rb->strrchr(path, '.');
+        if (ext && !rb->strcasecmp(ext, ".bmp"))
+            ret = rb->read_bmp_file(path, bm, work_size, format, NULL);
+        else
+            ret = rb->read_jpeg_file(path, bm, work_size, format, NULL);
+    }
+    else if (id3->has_embedded_albumart && id3->albumart.type == AA_TYPE_JPG)
+    {
+        int fd = rb->open(id3->path, O_RDONLY);
+        if (fd >= 0)
+        {
+            if (rb->lseek(fd, id3->albumart.pos, SEEK_SET) >= 0)
+                ret = rb->read_jpeg_fd(fd, bm, work_size, format, NULL);
+            rb->close(fd);
+        }
+    }
+    return ret;
+}
+
+static void load_art(struct mp3entry *id3)
+{
+    char key[sizeof(art_key)], *slash;
     int ret = 0;
 
     /* the same folder and album share a cover: decode it only once */
@@ -959,24 +1107,7 @@ static void load_art(struct mp3entry *id3)
     art.width = art.height = ART_SIZE;
     art.data = work_buf;
 
-    if (rb->search_albumart_files(id3, "", path, sizeof(path)))
-    {
-        const char *ext = rb->strrchr(path, '.');
-        if (ext && !rb->strcasecmp(ext, ".bmp"))
-            ret = rb->read_bmp_file(path, &art, work_size, format, NULL);
-        else
-            ret = rb->read_jpeg_file(path, &art, work_size, format, NULL);
-    }
-    else if (id3->has_embedded_albumart && id3->albumart.type == AA_TYPE_JPG)
-    {
-        int fd = rb->open(id3->path, O_RDONLY);
-        if (fd >= 0)
-        {
-            if (rb->lseek(fd, id3->albumart.pos, SEEK_SET) >= 0)
-                ret = rb->read_jpeg_fd(fd, &art, work_size, format, NULL);
-            rb->close(fd);
-        }
-    }
+    ret = decode_cover(id3, &art);
     if (ret > 0 && art.width > 0 && art.height > 0 &&
         art.width <= ART_SIZE && art.height <= ART_SIZE)
     {
@@ -1287,6 +1418,8 @@ static void draw_header(long pos)
                      queue_length());
     else if (tapping)
         rb->strcpy(right, "Tap Along");
+    else if (reading)
+        rb->strcpy(right, "Wikipedia");
     else if (show_credits)
         rb->strcpy(right, "Credits");
     else if (browsing && kind == LYR_SYNCED)
@@ -1304,7 +1437,8 @@ static void draw_header(long pos)
 
     w = text_width(right, rb->strlen(right), font_small);
     draw_clipped(LCD_WIDTH - MARGIN - w, y, w, right, font_small,
-                 show_queue || show_credits || browsing || seek_to >= 0 || track.paused ||
+                 show_queue || show_credits || reading || browsing || seek_to >= 0 ||
+                 track.paused ||
                  tapping ?
                  blend(col_accent, 230, y) : ink(150, y));
     draw_clipped(MARGIN, y, TEXT_W - w - 10, track.title, font_small,
@@ -1342,6 +1476,118 @@ static void draw_dots(int x, int y, int top, int strength, int progress)
         rb->lcd_fillrect(x + 1, y + 1, size - 2, size - 2);
         rb->lcd_fillrect(x, y + 2, size, size - 4);
     }
+}
+
+/* ---- covers of other albums in the library ---------------------------- */
+
+static struct cover {
+    uint32_t id;                /* hash of the path; 0 = free */
+    short w, h;                 /* 0: it has none */
+    fb_data pixels[COVER_SIZE * COVER_SIZE];
+} covers[MAX_COVERS];
+
+/* "../../Band/Album/01 Song.flac", seen from the folder of this song */
+static bool place_path(const char *place, char *path, size_t size)
+{
+    char *slash;
+    const char *tab = rb->strchr(place, '\t');
+    int len = tab ? tab - place : (int)rb->strlen(place);
+
+    rb->strlcpy(path, track.path, size);
+    slash = rb->strrchr(path, '/');
+    while (slash && len > 3 && !rb->strncmp(place, "../", 3))
+    {
+        *slash = '\0';
+        slash = rb->strrchr(path, '/');
+        place += 3;
+        len -= 3;
+    }
+    if (!slash || slash + 1 + len >= path + size)
+        return false;
+    rb->memcpy(slash + 1, place, len);
+    slash[1 + len] = '\0';
+    return true;
+}
+
+/* The cover for a place; with `load` false only if it is in memory already.
+ * NULL if it is not, or if the album has none. */
+static struct cover *get_cover(const char *place, bool load)
+{
+    static struct mp3entry id3;
+    static char path[MAX_PATH];
+    static int oldest;
+    struct bitmap bm;
+    struct cover *c;
+    uint32_t id;
+    int i, fd;
+
+    if (!place_path(place, path, sizeof(path)))
+        return NULL;
+    id = hash_text(5381, path) | 1;
+    for (i = 0; i < MAX_COVERS; i++)
+        if (covers[i].id == id)
+            return covers[i].w > 0 ? &covers[i] : NULL;
+    if (!load)
+        return NULL;
+
+    c = &covers[oldest];
+    oldest = (oldest + 1) % MAX_COVERS;
+    c->id = id;
+    c->w = c->h = 0;
+    fd = rb->open(path, O_RDONLY);
+    if (fd < 0)
+        return NULL;
+    if (rb->get_metadata(&id3, fd, path))
+    {
+        rb->strlcpy(id3.path, path, sizeof(id3.path));
+        rb->memset(&bm, 0, sizeof(bm));
+        bm.width = bm.height = COVER_SIZE;
+        bm.data = work_buf;
+        if (decode_cover(&id3, &bm) > 0 && bm.width > 0 && bm.height > 0 &&
+            bm.width <= COVER_SIZE && bm.height <= COVER_SIZE)
+        {
+            rb->memcpy(c->pixels, work_buf, bm.width * bm.height * sizeof(fb_data));
+            c->w = bm.width;
+            c->h = bm.height;
+        }
+    }
+    rb->close(fd);
+    return c->w > 0 ? c : NULL;
+}
+
+/* A cover centred on x, at `scale`/256 of its size and `strength`/256 of its
+ * brightness, cut off at the edges of the screen */
+static void draw_scaled(const struct cover *c, int x, int middle, int scale, int strength)
+{
+    static fb_data row[COVER_SIZE];
+    int w = c->w * scale / 256, h = c->h * scale / 256, i, j;
+    int from = MAX(0, w / 2 - x), to = MIN(w, LCD_WIDTH - x + w / 2);
+
+    if (to <= from)
+        return;
+    rb->lcd_set_drawmode(DRMODE_SOLID);
+    for (j = 0; j < h; j++)
+    {
+        const fb_data *src = c->pixels + (j * c->h / h) * c->w;
+        int y = middle - h / 2 + j;
+        struct rgb bg = backdrop_at(MAX(0, MIN(y, LCD_HEIGHT - 1)));
+        for (i = from; i < to; i++)
+        {
+            if (strength >= 256)
+                row[i - from] = src[i * c->w / w];
+            else
+            {
+                unsigned px = FB_UNPACK_SCALAR_LCD(src[i * c->w / w]);
+                int r = RGB_UNPACK_RED(px), g = RGB_UNPACK_GREEN(px);
+                int b = RGB_UNPACK_BLUE(px);
+                row[i - from] = FB_RGBPACK(bg.r + (r - bg.r) * strength / 256,
+                                           bg.g + (g - bg.g) * strength / 256,
+                                           bg.b + (b - bg.b) * strength / 256);
+            }
+        }
+        rb->lcd_bitmap(row, x - w / 2 + from, y, to - from, 1);
+    }
+    rb->lcd_set_drawmode(DRMODE_FG);
 }
 
 /* ---- instrumental breaks: who is playing, in place of the lyrics ------ */
@@ -1382,13 +1628,13 @@ static long note_time(int i)
            MAX(5000, MIN(12000, 2500 + 50 * (long)rb->strlen(credit_names(i))));
 }
 
-/* Go through credits and stories in turn, from `from` until `until`, or until
- * all have been shown if `once`. Returns the one at the time `at`, or -1, and
- * when it starts and ends. */
-static int walk_notes(long from, long until, long at, bool once,
+/* Go through credits and stories in turn, from `from` until `until`, each of
+ * them once. Returns the one at the time `at`, or -1 when nothing is left to
+ * tell, and when that starts and ends. */
+static int walk_notes(long from, long until, long at,
                       struct shown *shown, long *start, long *end)
 {
-    int ncredits = count_credits(false), found = -1, i;
+    int found = -1, i;
     long t = from;
 
     while (true)
@@ -1396,9 +1642,8 @@ static int walk_notes(long from, long until, long at, bool once,
         int story = nth_of(shown->stories, true), credit = -1;
         if (story >= 0 && t + note_time(story) > until)
             story = -1;     /* no time to read it: keep it for the next break */
-        if (ncredits > 0 && t + NOTE_MS <= until &&
-            !(once && shown->credits >= ncredits))
-            credit = nth_credit(shown->credits);
+        if (t + NOTE_MS <= until)
+            credit = nth_of(shown->credits, false);
         if (story >= 0 && (credit < 0 || shown->stories < shown->credits))
         {
             i = story;
@@ -1419,9 +1664,13 @@ static int walk_notes(long from, long until, long at, bool once,
         }
         t += note_time(i);
     }
-    if (found >= 0 && *end == t && !once)
-        *end = until;       /* the last one stays */
-    return found >= 0 && at < *end ? found : -1;
+    if (found >= 0 && *end == t && until - t < NOTE_MS)
+        *end = until;       /* too short for anything else: the last one stays */
+    if (found >= 0 && at < *end)
+        return found;
+    *start = t;
+    *end = until;
+    return -1;
 }
 
 /* The credit or story to show now, SHOW_COVER for a song without any, or
@@ -1435,28 +1684,23 @@ static int break_credit(int current, long pos, int *strength)
     if (browsing || kind != LYR_SYNCED || nlines == 0 || cfg_show == BREAKS_NONE ||
         !break_window(current, &from, &until) || at < from || at >= until)
         return SHOW_LYRICS;
-    if (count_credits(false) + count_credits(true) == 0)
-    {
-        *strength = MIN(256, MIN(at - from, until - at) * 256 / FADE_MS);
-        return have_art || track.album[0] || track.artist[0] ? SHOW_COVER :
-                                                               SHOW_LYRICS;
-    }
     for (i = 0; i < current; i++)
     {
         long a, b;
         if (break_window(i, &a, &b))
-            walk_notes(a, b, -1, false, &shown, &start, &end);
+            walk_notes(a, b, -1, &shown, &start, &end);
     }
-    note = walk_notes(from, until, at, false, &shown, &start, &end);
-    if (note < 0)
-        return SHOW_LYRICS;
+    note = walk_notes(from, until, at, &shown, &start, &end);
     *strength = MIN(256, MIN(at - start, end - at) * 256 / FADE_MS);
+    if (note < 0)       /* all told: the cover */
+        return have_art || track.album[0] || track.artist[0] ? SHOW_COVER :
+                                                               SHOW_LYRICS;
     note_part = (at - start) * 256 / MAX(1, end - start);
     return note;
 }
 
 /* Without lyrics the whole song is a break: the title card, then all there is
- * to tell, then the card again for a while. SHOW_COVER stands for the card. */
+ * to tell, then the card again. SHOW_COVER stands for the card. */
 static int listening_credit(long pos, int *strength)
 {
     struct shown shown = { 0, 0 };
@@ -1466,10 +1710,9 @@ static int listening_credit(long pos, int *strength)
 
     for (i = 0; (note = nth_of(i, true)) >= 0; i++)
         total += note_time(note);
-    if (total == 0 || at < 0)
+    if (at < 0 || at >= total)
         return SHOW_COVER;
-    at %= total + 2 * LISTEN_CARD_MS;
-    note = walk_notes(0, total, at, true, &shown, &start, &end);
+    note = walk_notes(0, total, at, &shown, &start, &end);
     if (note < 0)
         return SHOW_COVER;
     *strength = MIN(256, MIN(at - start, end - at) * 256 / FADE_MS);
@@ -1507,9 +1750,30 @@ static void draw_cover(int strength, int dots_y)
     }
 }
 
+/* Whether the whole story can be opened: not for facts from the credits */
+static bool can_open(int i)
+{
+    return i >= 0 && credits.whole && (!rb->strcmp(credit_role(i), "story") ||
+                                       !rb->strcmp(credit_role(i), "after"));
+}
+
+/* "from Wikipedia", and how to read more */
+static const char *story_heading(int i)
+{
+    static char text[80];
+    if (!can_open(i))
+        return story_label(i);
+    rb->snprintf(text, sizeof(text), "%s - " TAP_BUTTON " twice: more", story_label(i));
+    if (text_width(text, rb->strlen(text), font_small) > TEXT_W)
+        rb->strcpy(text, "Wikipedia - " TAP_BUTTON " twice: more");
+    if (text_width(text, rb->strlen(text), font_small) > TEXT_W)
+        rb->strcpy(text, "Wikipedia - " TAP_BUTTON " x2");
+    return text;
+}
+
 static void draw_break(int credit, int strength, int progress)
 {
-    const char *role = credit >= 0 && is_story(credit) ? story_label(credit) :
+    const char *role = credit >= 0 && is_story(credit) ? story_heading(credit) :
                        credit >= 0 ? credit_role(credit) :
                        track.album[0] ? "from the album" : "by";
     const char *s = credit >= 0 ? credit_names(credit) :
@@ -1520,6 +1784,20 @@ static void draw_break(int credit, int strength, int progress)
     int dots_y = VIEW_Y + VIEW_H - 24, max_rows, n = 0, y;
     bool more = false;          /* on the next page */
 
+    int top = VIEW_Y;
+    struct cover *cover = NULL;
+
+    if (credit >= 0 && credits.line[credit].place >= 0 && LCD_HEIGHT >= 200)
+        cover = get_cover(credits.buf + credits.line[credit].place, true);
+    if (cover)      /* the other album that it is about */
+    {
+        draw_scaled(cover, LCD_WIDTH / 2, VIEW_Y + 2 + cover->h / 2, 256, strength);
+        top += cover->h + 6;
+        font = font_for(s, rb->strlen(s), font_small);
+        fh = rb->font_get(font)->height;
+        if (progress < 0)
+            dots_y += 16;
+    }
     if (progress >= 0)
         draw_dots((LCD_WIDTH - DOTS_W) / 2, dots_y, 0, 256, progress);
     if (credit == SHOW_COVER && have_art)
@@ -1527,14 +1805,14 @@ static void draw_break(int credit, int strength, int progress)
         draw_cover(strength, dots_y);
         return;
     }
-    max_rows = MAX(1, (dots_y - VIEW_Y - sh - 10) / fh);
+    max_rows = MAX(1, (dots_y - top - sh - 10) / fh);
     for (p = s; *p && n < max_rows; n++)
         for (p += fit_text(p, TEXT_W, font); *p == ' '; p++);
     if (*p && sh < fh)      /* a long story: smaller letters */
     {
         font = font_for(s, rb->strlen(s), font_small);
         fh = rb->font_get(font)->height;
-        max_rows = MAX(1, (dots_y - VIEW_Y - sh - 10) / fh);
+        max_rows = MAX(1, (dots_y - top - sh - 10) / fh);
         for (p = s, n = 0; *p && n < max_rows; n++)
             for (p += fit_text(p, TEXT_W, font); *p == ' '; p++);
     }
@@ -1550,7 +1828,7 @@ static void draw_break(int credit, int strength, int progress)
         more = rows > (page + 1) * max_rows;
     }
 
-    y = VIEW_Y + (dots_y - VIEW_Y - sh - 6 - n * fh) / 2;
+    y = top + (dots_y - top - sh - 6 - n * fh) / 2;
     draw_centred(y, role, font_small,
                  blend(col_accent, strength * 230 / 256, y));
     y += sh + 6;
@@ -1716,36 +1994,37 @@ static void draw_card(const char *small, const char *big, const char *line1,
     }
 }
 
-/* Which credit to show on a card; steps every few seconds */
-static int card_note(void)
-{
-    return (*rb->current_tick - card_since) / (NOTE_MS * HZ / 1000);
-}
-
 static void draw_track_card(void)
 {
     const char *status = kind == LYR_INSTRUMENTAL ? "Instrumental - just listen" :
                          kind == LYR_NONE ? "No lyrics for this song" : NULL;
     char small[40], text[MAX_ROW_LEN], from[80];
-    int i, n = card_note();
+    int i;
 
     rb->snprintf(small, sizeof(small), LCD_WIDTH >= 220 ? "Track %d of %d" : "%d of %d",
                  track.number, track.total);
     rb->snprintf(from, sizeof(from), "%s%s%s", credits.year,
                  credits.year[0] && credits.label[0] ? " - " : "", credits.label);
-    if (status)
+    for (i = 0; i < credits.nlines && kind >= LYR_PLAIN; i++)
     {
-        /* the card stays: say so first, then go through the credits */
-        if (n > 0 && credit_note(n - 1, text, sizeof(text)))
+        if (!rb->strcmp(credit_role(i), "written by") && !status)
+        {
+            rb->snprintf(text, sizeof(text), "written by %s", credit_names(i));
             status = text;
+        }
+        else if (!rb->strncmp(credit_names(i), "Listen for ", 11) &&
+                 cfg_show == BREAKS_ALL)
+        {
+            char *dot;          /* better still: something to listen for */
+            rb->strlcpy(text, credit_names(i), sizeof(text));
+            dot = text;
+            while (*dot && !(dot[0] == '.' && (dot[1] == ' ' || !dot[1])))
+                dot++;
+            *dot = '\0';        /* the first sentence */
+            status = text;
+            break;
+        }
     }
-    else
-        for (i = 0; i < credits.nlines; i++)
-            if (!rb->strcmp(credit_role(i), "written by"))
-            {
-                rb->snprintf(text, sizeof(text), "written by %s", credit_names(i));
-                status = text;
-            }
     draw_card(small, track.title, track.artist, track.album, from, status);
 }
 
@@ -1801,16 +2080,299 @@ static void open_credits(void)
     credits_scroll = 0;
 }
 
-/* After the last song: the card, then what became of the album, and again */
-static int finished_note(void)
+/* ---- a whole story: the paragraphs that a sentence comes from ---------- */
+
+static char story_text[MAX_STORY];      /* heading, paragraphs, each with its \0 */
+static struct { short start, len; } story_rows[MAX_STORY_ROWS];     /* -1: a gap */
+static int  story_nrows;
+
+static void add_story_row(int start, int len)
+{
+    if (story_nrows < MAX_STORY_ROWS)
+    {
+        story_rows[story_nrows].start = start;
+        story_rows[story_nrows].len = len;
+        story_nrows++;
+    }
+}
+
+/* Find the line of this sentence in album.stories: "sentence, heading,
+ * paragraph, ..." with tabs between them. False if it is not there. */
+static bool read_story(const char *sentence)
+{
+    int want = rb->strlen(sentence), used = 0, at = 0, fd, n, i;
+    bool same = true, found = false, done = false;
+    static char chunk[1024], path[MAX_PATH];
+    char *slash;
+
+    rb->strlcpy(path, track.path, sizeof(path));
+    slash = rb->strrchr(path, '/');
+    if (!slash)
+        return false;
+    rb->strlcpy(slash + 1, "album.stories", sizeof(path) - (slash + 1 - path));
+    fd = rb->open(path, O_RDONLY);
+    if (fd < 0)
+        return false;
+    while (!done && (n = rb->read(fd, chunk, sizeof(chunk))) > 0)
+        for (i = 0; i < n && !done; i++)
+        {
+            char c = chunk[i];
+            if (found)
+            {
+                if (c == '\n' || used >= MAX_STORY - 1)
+                    done = true;
+                else
+                    story_text[used++] = c == '\t' ? '\0' : c;
+            }
+            else if (c == '\n')
+            {
+                at = 0;
+                same = true;
+            }
+            else if (same && at == want && c == '\t')
+                found = true;
+            else if (same)
+                same = at < want && sentence[at++] == c;
+        }
+    rb->close(fd);
+    /* never end in the middle of a character */
+    while (used > 0 && used >= MAX_STORY - 1 && (story_text[used-1] & 0x80))
+        used--;
+    story_text[used] = '\0';
+    if (!found || used == 0)
+        return false;
+
+    story_nrows = 0;
+    for (at = 0; at < used; at += rb->strlen(story_text + at) + 1)
+    {
+        const char *s = story_text + at;
+        int font = at == 0 ? font_small : font_lyric;
+        if (at > 0)
+            add_story_row(-1, 0);
+        font = font_for(s, rb->strlen(s), font);
+        while (*s)
+        {
+            int len = fit_text(s, TEXT_W, font);
+            add_story_row(s - story_text, len);
+            for (s += len; *s == ' '; s++);
+        }
+    }
+    return true;
+}
+
+static void open_story(void)
+{
+    if (!read_story(credit_names(open_note)))
+    {
+        show_toast("There is no more to this one");
+        return;
+    }
+    reading = true;
+    story_scroll = 0;
+    browsing = show_queue = show_credits = false;
+}
+
+static void draw_story(void)
+{
+    static struct viewport vp;
+    int heading = rb->strlen(story_text), y = 4 - story_scroll, i;
+
+    rb->viewport_set_defaults(&vp, SCREEN_MAIN);
+    vp.x = 0;
+    vp.y = VIEW_Y;
+    vp.width = LCD_WIDTH;
+    vp.height = VIEW_H;
+    vp.drawmode = DRMODE_FG;
+    vp.flags = 0;
+    rb->lcd_set_viewport(&vp);
+    for (i = 0; i < story_nrows; i++)
+    {
+        int start = story_rows[i].start, len = story_rows[i].len, fh;
+        bool top = start >= 0 && start < heading;
+        char row[MAX_ROW_LEN + 1];
+
+        if (start < 0)
+        {
+            y += 8;
+            continue;
+        }
+        rb->memcpy(row, story_text + start, len);
+        row[len] = '\0';
+        fh = rb->font_get(font_for(row, len, top ? font_small : font_lyric))->height;
+        if (y + fh > 0 && y < VIEW_H)
+            draw_clipped(MARGIN, y, TEXT_W + 8, row, top ? font_small : font_lyric,
+                         top ? blend(col_accent, 230, VIEW_Y + y) :
+                               ink(240, VIEW_Y + y));
+        y += fh;
+    }
+    story_height = y + story_scroll + 8;
+    rb->lcd_set_viewport(NULL);
+    rb->lcd_set_drawmode(DRMODE_FG);
+}
+
+/* ---- where to go next: albums that have something in common with this one,
+ * as a row of covers to flip through with the wheel ---------------------- */
+
+static struct {
+    char place[MAX_PATH], why[200], album[72], artist[72];
+} next_album[MAX_NEXT];
+static int nnext;
+
+/* Collect them from the links of all the songs on this album */
+static void find_next(void)
+{
+    static char line[1024], path[MAX_PATH];
+    char *field[5], *p;
+    int fd, i, n;
+
+    nnext = 0;
+    next_at = -1;
+    if (cfg_show != BREAKS_ALL)
+        return;
+    rb->strlcpy(path, track.path, sizeof(path));
+    p = rb->strrchr(path, '/');
+    if (!p)
+        return;
+    rb->strlcpy(p + 1, "album.credits", sizeof(path) - (p + 1 - path));
+    fd = rb->open(path, O_RDONLY);
+    if (fd < 0)
+        return;
+    while (nnext < MAX_NEXT && rb->read_line(fd, line, sizeof(line)) > 0)
+    {
+        if (rb->strncmp(line, "link\t", 5))
+            continue;
+        for (n = 0, p = line; p && n < 5; n++)  /* link, why, place, album, artist */
+        {
+            field[n] = p;
+            p = rb->strchr(p, '\t');
+            if (p)
+                *p++ = '\0';
+        }
+        if (n < 5 || rb->strlen(field[2]) >= sizeof(next_album[0].place))
+            continue;
+        for (i = 0; i < nnext; i++)
+            if (!rb->strcmp(next_album[i].album, field[3]))
+                break;
+        if (i < nnext)
+            continue;
+        rb->strcpy(next_album[i].place, field[2]);
+        rb->strlcpy(next_album[i].why, field[1], sizeof(next_album[i].why));
+        rb->strlcpy(next_album[i].album, field[3], sizeof(next_album[i].album));
+        rb->strlcpy(next_album[i].artist, field[4], sizeof(next_album[i].artist));
+        plain_hyphens(next_album[i].why);
+        plain_hyphens(next_album[i].album);
+        plain_hyphens(next_album[i].artist);
+        nnext++;
+    }
+    rb->close(fd);
+}
+
+static void draw_empty_cover(int x, int middle, int size)
+{
+    rb->lcd_set_foreground(ink(40, middle));
+    rb->lcd_fillrect(x - size / 2, middle - size / 2, size, size);
+}
+
+static bool covers_loading;     /* draw again for the next one */
+
+/* One cover is read per frame, the one in the middle first */
+static struct cover *next_cover(int i)
+{
+    struct cover *c = get_cover(next_album[i].place, false);
+    static char path[MAX_PATH];
+    int n;
+
+    if (c || covers_loading || !place_path(next_album[i].place, path, sizeof(path)))
+        return c;
+    for (n = 0; n < MAX_COVERS; n++)
+        if (covers[n].id == (hash_text(5381, path) | 1))
+            return NULL;        /* tried: it has none */
+    covers_loading = true;
+    return get_cover(next_album[i].place, true);
+}
+
+static void draw_next(int at)
+{
+    int sh = rb->font_get(font_small)->height, fh = rb->font_get(font_lyric)->height;
+    int middle = 8 + sh + 6 + COVER_SIZE / 2, side, y;
+    struct cover *c = next_cover(at);
+    const char *why;
+
+    draw_centred(6, "where to go next", font_small, blend(col_accent, 230, 6));
+    for (side = -1; side <= 1; side += 2)
+    {
+        int i = at + side, x = LCD_WIDTH / 2 + side * (LCD_WIDTH / 2 - COVER_SIZE / 8);
+        struct cover *beside;
+        if (i < 0 || i >= nnext)
+            continue;
+        beside = next_cover(i);
+        if (beside)
+            draw_scaled(beside, x, middle, 190, 110);
+    }
+    if (c)
+        draw_scaled(c, LCD_WIDTH / 2, middle, 256, 256);
+    else
+        draw_empty_cover(LCD_WIDTH / 2, middle, COVER_SIZE);
+    y = middle + COVER_SIZE / 2 + 6;
+    draw_centred(y, next_album[at].album, font_lyric, ink(256, y));
+    y += fh;
+    draw_centred(y, next_album[at].artist, font_small, ink(170, y));
+    y += sh + 4;
+    for (why = next_album[at].why; *why && y + sh <= LCD_HEIGHT; y += sh)
+    {
+        char row[MAX_ROW_LEN + 1];
+        int len = fit_text(why, TEXT_W, font_small);
+        rb->strlcpy(row, why, len + 1);
+        draw_centred(y, y + 2 * sh > LCD_HEIGHT ? why : row, font_small, ink(130, y));
+        for (why += len; *why == ' '; why++);
+    }
+}
+
+#if PLUGIN_API_VERSION > 273
+#define INSERT_CONTEXT , NULL
+#else
+#define INSERT_CONTEXT
+#endif
+
+/* Play the album it came from: everything in that folder */
+static bool play_next(int i)
+{
+    static char path[MAX_PATH];
+    char *slash;
+
+    if (!place_path(next_album[i].place, path, sizeof(path)))
+        return false;
+    slash = rb->strrchr(path, '/');
+    if (!slash || slash == path)
+        return false;
+    *slash = '\0';
+    if (rb->playlist_remove_all_tracks(NULL) < 0 || rb->playlist_create(path, NULL) < 0 ||
+        rb->playlist_insert_directory(NULL, path, PLAYLIST_INSERT_LAST, false, false
+                                      INSERT_CONTEXT) < 0 ||
+        rb->playlist_amount() < 1)
+        return false;
+    rb->playlist_sync(NULL);
+    rb->playlist_start(0, 0, 0);
+    return true;
+}
+
+/* After the last song: the card, then what became of the album. Then the
+ * albums to go on with, which *next counts; it is -1 before that. */
+static int finished_note(int *next)
 {
     long at = (*rb->current_tick - finished_since) * 1000 / HZ, total = LISTEN_CARD_MS;
     int i, note;
 
-    if (cfg_show != BREAKS_ALL)
+    *next = next_at;
+    if (cfg_show != BREAKS_ALL || next_at >= 0)
         return -1;
     for (i = 0; (note = nth_after(i)) >= 0; i++)
         total += note_time(note);
+    if (nnext > 0 && at >= total)
+    {
+        *next = (at - total) / NEXT_MS % nnext;
+        return -1;
+    }
     at = at % total - LISTEN_CARD_MS;
     for (i = 0; at >= 0 && (note = nth_after(i)) >= 0; i++)
     {
@@ -1828,6 +2390,7 @@ static void draw_finished(void)
 {
     char time[40], note[64];
     long min = listened_ticks / HZ / 60;
+    int next, story = finished_note(&next);
 
     time[0] = '\0';
     if (min > 0)
@@ -1835,9 +2398,14 @@ static void draw_finished(void)
                      min, min == 1 ? "" : "s");
     rb->snprintf(note, sizeof(note), "%d moment%s saved",
                  moments, moments == 1 ? "" : "s");
-    if (finished_note() >= 0)
+    if (next >= 0)
     {
-        draw_break(finished_note(), 256, -1);
+        draw_next(next);
+        return;
+    }
+    if (story >= 0)
+    {
+        draw_break(story, 256, -1);
         return;
     }
     draw_card("That was", track.album[0] ? track.album : track.title,
@@ -1859,7 +2427,6 @@ static void start_card(bool show)
     long ticks = CARD_TICKS;
     int i;
 
-    card_since = *rb->current_tick;
     card_until = 0;
     credits_scroll = 0;
     if (!show)
@@ -1907,6 +2474,7 @@ static void new_track(struct mp3entry *id3, bool show_card)
     seek_to = -1;
     finished = false;
 
+    save_seen();
     load_lyrics();
     load_art(id3);
     load_credits(track.elapsed);
@@ -2523,9 +3091,31 @@ static int handle_action(int action)
 {
     if (tapping)
         return tap_action(action) == SYS_USB_CONNECTED ? AL_USB : AL_STAY;
+    if (reading)
+        switch (action)
+        {
+            case AL_WHEEL_FWD:
+            case AL_WHEEL_BACK:
+                story_scroll += action == AL_WHEEL_FWD ? 30 : -30;
+                story_scroll = MAX(0, MIN(story_scroll, story_height - VIEW_H));
+                return AL_STAY;
+            case ACTION_WPS_BROWSE:
+#ifdef AL_MIDDLE
+            case AL_SELECT:
+#endif
+                reading = false;
+                return AL_STAY;
+            case ACTION_WPS_MENU:
+            case ACTION_WPS_QUICKSCREEN:
+            case AL_SETTINGS:
+                reading = false;
+                break;
+            default:
+                break;
+        }
 #ifdef AL_MIDDLE
     if (action == AL_SELECT)    /* choose; with nothing to choose, the queue */
-        action = show_queue || (browsing && kind == LYR_SYNCED) ?
+        action = show_queue || (finished && nnext > 0) || (browsing && kind == LYR_SYNCED) ?
                  ACTION_WPS_PLAY : ACTION_WPS_MENU;
 #endif
 #ifdef AL_VOLUME
@@ -2556,6 +3146,14 @@ static int handle_action(int action)
                 credits_scroll = MIN(credits_scroll, credits_height - VIEW_H);
                 credits_scroll = MAX(credits_scroll, 0);
             }
+            else if (finished)
+            {
+                int next;
+                finished_note(&next);
+                if (nnext > 0)
+                    next_at = next < 0 ? 0 :
+                              MAX(0, MIN(next + (action == AL_WHEEL_FWD ? 1 : -1), nnext - 1));
+            }
             else
                 browse(action == AL_WHEEL_FWD ? 1 : -1);
             break;
@@ -2573,7 +3171,13 @@ static int handle_action(int action)
                 break;
             }
             if (finished)
+            {
+                int next;
+                finished_note(&next);
+                if (next >= 0 && !play_next(next))
+                    show_toast("Could not play it");
                 break;
+            }
             if (browsing && kind == LYR_SYNCED)
             {
                 seek(lines[browse_line].time - offset_ms);
@@ -2658,6 +3262,45 @@ static int handle_action(int action)
     return AL_STAY;
 }
 
+/* The main button opens a story when pressed twice, so what it does otherwise
+ * has to wait for a moment, but only while there is a story to open. Returns
+ * the action to do now, or ACTION_NONE. */
+static int wait_for_second(int action)
+{
+    long now = *rb->current_tick;
+
+    if (pressed_at && action == ACTION_UNKNOWN)
+    {
+        pressed_at = now ? now : 1;     /* going down again: wait for the release */
+        return ACTION_NONE;
+    }
+    if (pressed_at && action == AL_MAIN)
+    {
+        pressed_at = 0;
+        if (open_note >= 0)
+        {
+            open_story();
+            return ACTION_NONE;
+        }
+        return action;
+    }
+    if (pressed_at && (action != ACTION_NONE || TIME_AFTER(now, pressed_at + TWICE_TICKS)))
+    {
+        pressed_at = 0;
+        if (action == ACTION_NONE)
+            return AL_MAIN;
+        handle_action(AL_MAIN);     /* something else was pressed after it */
+        return action;
+    }
+    if (action == AL_MAIN && open_note >= 0 && !TIME_AFTER(now, open_until) &&
+        !reading && !browsing && !show_queue && !show_credits && !tapping)
+    {
+        pressed_at = now ? now : 1;
+        return ACTION_NONE;
+    }
+    return action;
+}
+
 /* Ease towards where the current line belongs. Returns true while moving. */
 static bool update_scroll(int current, long pos, long ticks)
 {
@@ -2705,7 +3348,7 @@ static int run(void)
     {
         struct mp3entry *id3 = rb->audio_current_track();
         int status = rb->audio_status(), action, ret, current;
-        int credit, strength = 256;
+        int credit, strength = 256, next, after;
         long now = *rb->current_tick, ticks = now - last_tick, pos;
         bool playing = status & AUDIO_STATUS_PLAY, moving, card;
         unsigned state;
@@ -2752,6 +3395,7 @@ static int run(void)
                 end_tapping();
             finished = true;
             finished_since = now;
+            find_next();
             browsing = show_credits = false;
             redraw = true;
         }
@@ -2767,13 +3411,25 @@ static int run(void)
         current = browsing ? browse_line : kind == LYR_SYNCED ? line_at(pos) :
                   tapping ? MIN(tap_line, tap_last(nlines)) : 0;
         card = (card_until || kind < LYR_PLAIN) && !show_credits &&
-               !show_queue;
-        credit = show_credits || show_queue || finished ? SHOW_LYRICS :
+               !show_queue && !reading;
+        credit = show_credits || show_queue || reading || finished ? SHOW_LYRICS :
                  !card ? break_credit(current, pos, &strength) :
                  kind < LYR_PLAIN && !card_until ? listening_credit(pos, &strength) :
                  SHOW_COVER;
-        moving = !finished && !card && !show_credits && !show_queue &&
+        moving = !finished && !card && !show_credits && !show_queue && !reading &&
                  update_scroll(current, pos, ticks);
+
+        if (credit >= 0 && strength == 256)     /* not when skipping past it */
+            mark_seen(credit);
+        next = -1;
+        after = finished ? finished_note(&next) : -1;
+        if (!reading && can_open(finished ? after : credit))
+        {
+            open_note = finished ? after : credit;
+            open_until = now + GRACE_TICKS;
+        }
+        if (next >= 0)          /* here the button starts the album */
+            open_note = -1;
 
         /* redraw only if something visible changed: saves battery */
         state = track.length > 0 ? pos * TEXT_W / track.length : 0;
@@ -2785,9 +3441,10 @@ static int run(void)
             state = state * 31 + pos / (strength < 256 ? 30 : 100);
         state = state * 31 + credit + 1;
         if (finished)
-            state = state * 31 + finished_note() * 8 + note_part / 32;
+            state = state * 31 + after * 8 + (after >= 0 ? note_part / 32 : 0) +
+                    (next + 1) * 1024;
         state = state * 31 + (tapping ? tap_line + 1 : 0);
-        state = state * 31 + (card ? card_note() : 0) + show_credits;
+        state = state * 31 + show_credits + reading * 2;
         state = state * 31 + (show_queue ? queue_current() * 512 + queue_at + 1 : 0);
         if (state != last_state || moving || redraw)
         {
@@ -2795,6 +3452,12 @@ static int run(void)
             if (show_queue)
             {
                 draw_queue();
+                draw_header(pos);
+                draw_footer(pos);
+            }
+            else if (reading)
+            {
+                draw_story();
                 draw_header(pos);
                 draw_footer(pos);
             }
@@ -2827,11 +3490,18 @@ static int run(void)
             draw_toast();
             rb->lcd_update();
             last_state = state;
-            redraw = show_queue && queue_loading;   /* read the next title */
+            /* read the next title, or the next cover */
+            redraw = (show_queue && queue_loading) || (finished && covers_loading);
+            covers_loading = false;
         }
 
         action = rb->get_custom_action(CONTEXT_PLUGIN, moving ? HZ/33 : HZ/20,
                                        al_context);
+        if (!reading)
+        {
+            action = wait_for_second(action);
+            redraw = redraw || reading;
+        }
         if (action == ACTION_NONE)
             continue;
         ret = handle_action(action);
@@ -2864,11 +3534,13 @@ enum plugin_status plugin_start(const void *parameter)
     if (!cfg_asked)
         offer_menu_entry();
     load_fonts();
+    load_seen();
 
     rb->viewportmanager_theme_enable(SCREEN_MAIN, false, NULL);
     apply_backlight();
 
     ret = run();
+    save_seen();
 
 #ifdef HAVE_BACKLIGHT
     backlight_use_settings();

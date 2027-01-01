@@ -15,12 +15,19 @@ and who is playing, right on your Rockbox player. No phone, no internet.
   No credits known? Then you see the album cover.
 - **The story behind the song.** Where the title came from, what went wrong in the
   studio, whose baby you can hear crying: a few sentences from Wikipedia, between the
-  credits. Songs without lyrics get them too, all the way through.
+  credits. Songs without lyrics get them too. Want to know more? Press Play twice
+  (Select on players with a middle button) to read the whole passage.
+- **Something to listen for.** "Listen for the accordion: Krist Novoselic. No other song
+  on the album has it." Cues from the credits, also on the title card.
+- **Nothing twice.** A story or credit that you have seen does not come back in the next
+  song. When all is told, you see the cover.
 - **It knows your library.** "Steve Albini also recorded *Yanqui U.X.O.*", or "You have
   the song this one samples": it points out the producers, studios and musicians that
-  your albums share.
+  your albums share, and shows the cover of the other album.
 - **A beginning and an end.** An album opens with where it was made and when it came
   out. After the last song you read what became of it: charts, sales, awards.
+  Then it shows where to go next: albums of yours that have something in common with
+  this one. Flip through the covers with the wheel, and press Play to start one.
 - **As much as you like.** Too much to read? Show only the credits, or just the lyrics.
 - **Looks like your theme.** It picks up the colours and font of the theme you
   already use, light or dark. Or take the colours from the album cover.
@@ -143,7 +150,7 @@ and it carries on.
   [LRCLIB](https://lrclib.net). If you want credits and stories, artist, album and song
   names to [MusicBrainz](https://musicbrainz.org) and [Wikipedia](https://en.wikipedia.org).
   Nothing else.
-- **Is this AI?** The script does not use any. It looks things up, and picks sentences
+- **Is this AI?** Not this. It looks things up, and picks sentences
   by simple rules: "accidentally" and "daughter" are good, chart positions are not. So
   now and then it picks a dull or an odd one.
 
@@ -219,7 +226,8 @@ delete `~/.cache/rblyrics`.
 - **"ffprobe is missing"**: install ffmpeg, see step 2, and open a new terminal.
 - **"No lyrics for this song"**: LRCLIB has none, or the song's title and artist
   tags do not match. `python3 cli/rblyrics status FOLDER` shows what each album has.
-- **Lyrics early or late**: *Lyrics Timing* in the settings.
+- **Lyrics early or late**: *Lyrics Timing* in the settings. Many songs like that?
+  See `sync` under [More about the script](#more-about-the-script).
 - **Active Listening is not in the list in Now Playing**: open it once from
   Plugins > Applications and say yes, or use *Add to Now Playing* in its settings.
   The list has room for four entries of your choice; if it is full, the last one
@@ -235,17 +243,27 @@ delete `~/.cache/rblyrics`.
     python3 cli/rblyrics status  FOLDER            # what each album has
     python3 cli/rblyrics copy    LIBRARY PLAYER    # bring lyrics to albums already there
     python3 cli/rblyrics share   FOLDER            # publish the lyrics you timed
+    python3 cli/rblyrics sync    FOLDER            # fix lyrics that run early or late
 
 - `fetch` writes `Song.lrc` (timed) or `Song.txt` (untimed). Lyrics in the song's own
   tags are used too. Options: `--exclude Audiobooks` (skip folders with that name),
   `--dry-run`, `--offline` (tags only), `--upgrade` (try again for timed lyrics),
   `--force`.
+- `sync` is for lyrics that run early or late because they were timed to another
+  edition of the album. It listens to a few short parts of each song, compares the words
+  with the lyrics, and if all lines are off by the same time, it puts that in the
+  `[offset:]` tag of the `.lrc` file. Songs it is not sure about stay as they are.
+  This is the only part that uses AI: [faster-whisper](https://github.com/SYSTRAN/faster-whisper),
+  a speech recogniser that runs on your own computer and sends nothing anywhere. It is
+  optional, and you install it yourself; `sync` tells you how. `--dry-run` only shows
+  what it would do.
 - `credits` writes an `album.credits` file into each album folder: players, writers,
   producers, studios, samples, and the original artist of a cover. When only the
   members of the band are known, that is what it says. `--upgrade` adds what is new to
   files from an earlier version.
 - Run `credits` on the whole library, not on one album: at the end it compares all
   albums with each other, without internet, and notes what they have in common.
+- The passages around the stories are in `album.stories`, next to `album.credits`.
 - The stories are sentences from English Wikipedia
   ([CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)). The first line of
   `album.credits` links to the articles they come from. Do not like one? Delete its
@@ -281,6 +299,8 @@ human who wanted to listen to albums.
   2008-2009. It comes with Rockbox, runs on far more players, and can do things this
   plugin does not, such as lyrics from MP3 tags and word by word. The `.lrc` files that
   the script saves work in it too (set its Encoding to UTF-8 for accents).
+- **[faster-whisper](https://github.com/SYSTRAN/faster-whisper)** and OpenAI's Whisper
+  model, which `sync` uses to hear where the lines start.
 - **LRCLIB**, **MusicBrainz** and **Wikipedia**, and everybody who contributes to them.
 - The **Rockbox** developers, and the makers of its themes.
 

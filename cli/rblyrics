@@ -10,13 +10,16 @@ the Active Listening plugin and Rockbox's own lrcplayer look for them.
   rblyrics credits /media/sdcard/Music       who plays, sings and wrote what
   rblyrics copy   ~/Music /media/sdcard/Music
                                              lyrics prepared on the computer
+  rblyrics sync   /media/sdcard/Music        fix lyrics that run early or late
   rblyrics share  /media/sdcard/Music        give LRCLIB the lyrics you timed
 
 Sources, in order: lyrics embedded in the song's tags (if timed), LRCLIB
 (https://lrclib.net), then untimed embedded lyrics.
-Needs Python 3.9+ and ffprobe (part of ffmpeg). No Python packages.
+Needs Python 3.9+ and ffprobe (part of ffmpeg). No Python packages, except that
+"sync" needs faster-whisper.
 """
 import argparse
+import difflib
 import functools
 import hashlib
 import json
@@ -24,6 +27,7 @@ import os
 import re
 import shlex
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -655,11 +659,12 @@ def status(args):
 MB_API = os.environ.get("RBLYRICS_MB_API", "https://musicbrainz.org/ws/2")
 MB_PACE = Pace(float(os.environ.get("RBLYRICS_GAP", "1.1")))    # their limit is 1/s
 CREDITS_FILE = "album.credits"
+STORIES_FILE = "album.stories"  # the paragraphs that the stories come from
 # Lines that do not name a musician on the song
-LINE_ROLES = {"written by", "engineer", "samples", "sampled by", "originally by", "story",
+LINE_ROLES = {"written by", "engineer", "listen", "samples", "sampled by", "originally by", "story",
               "link", "before", "after", "recorded at", "produced by", "recorded by",
               "mixed by", "remixed by", "arranged by"}
-CREDITS_NOTE = "# with covers, samples, studios, stories and albums\n"     # older files lack it
+CREDITS_NOTE = "# with covers, samples, studios, whole stories, albums and artists\n"     # older files lack it
 WORK_ROLES = {"composer", "lyricist", "writer"}
 STAFF_ROLES = {"producer": "produced by", "mix": "mixed by",
                "recording": "recorded by", "engineer": "engineer",
@@ -933,7 +938,10 @@ def find_release(songs, known=()):
 
 WIKI_API = os.environ.get("RBLYRICS_WIKI_API", "https://en.wikipedia.org/w/api.php")
 WIKI_PACE = Pace(float(os.environ.get("RBLYRICS_GAP", "0.5")))
-STORIES = 5             # per song
+STORIES = 6             # per song
+FILL_UP = 4             # songs without that many get stories about the album or band
+PASSAGE = 400           # shorter paragraphs bring the next one along
+LONGEST = 3500          # bytes; the plugin keeps one passage in memory
 # Parts of an article that are not about how the music came to be
 DULL_PART = re.compile(
     r"(critical |commercial )?(reception|performance|response)|charts?|certif|track ?list|"
@@ -941,7 +949,7 @@ DULL_PART = re.compile(
     r"release|bibliog|weekly|year-end|sources|footnotes|formats|promotion|tour|"
     r"music video|cover versions|other versions|live|covers", re.I)
 DULL = re.compile(
-    r"\b(chart(ed|s)?|peaked|certified|billboard|copies|review(er|s|ed)?|critics?|"
+    r"\b(chart(ed|s)?|peak(ed|ing|s)|certified|billboard|copies|review(er|s|ed)?|critics?|"
     r"ranked|magazine|acclaim\w*|grammys?|nominat\w+|number one|top \d+|streaming|"
     r"ratings?|vinyl|reissued?|pre-?orders?|website|press release|liner notes|"
     r"according to|noted|stated|commented|argued|described)\b", re.I)
@@ -969,7 +977,7 @@ LEANING = re.compile(
     r"later|afterwards?|furthermore|moreover|instead|included?|included are|despite|"
     r"for (this|example|us|him|her)|here|there|in return|shortly after\w*|of \w+ing|"
     r"others?|as|while|though|although|once|"
-    r"the (latter|former|other|two|three|video|pair|duo|trio|result|process))\b", re.I)
+    r"the (image|name|latter|former|other|two|three|video|pair|duo|trio|result|process))\b", re.I)
 FILLED = re.compile(r"(subsequently|eventually|ultimately|initially|reportedly|apparently|"
                     r"notably|in fact|at the time),? ", re.I)
 
@@ -1016,6 +1024,48 @@ def find_articles(wanted):
     return found
 
 
+ARTIST = re.compile(r"\b(bands?|musicians?|singers?|songwriters?|rappers?|duo|trio|group|"
+                    r"composers?|djs?|producers?|supergroup|orchestra|ensemble|project|"
+                    r"guitarist|pianist|collective)\b", re.I)
+
+
+def find_artist(name, albums):
+    """Title of the article about an artist. Names are often shared, so it has to
+    mention one of the albums."""
+    name = re.sub(r"[#<>\[\]|{}_]", " ", name).strip()
+    if not name or simplify(name) in ("various artists", "various", "unknown artist"):
+        return None
+    result = wiki(titles="|".join([f"{name} (band)", f"{name} (musician)", f"{name} (singer)",
+                                   f"{name} (rapper)", f"{name} (group)", name]),
+                  prop="description")
+    pages = [page for page in result.get("pages", []) if not page.get("missing")
+             and ARTIST.search(page.get("description", ""))]
+    for page in sorted(pages, key=lambda page: "(" not in page["title"]):
+        text = f" {simplify(article_text(page['title']))} "
+        if any(f" {simplify(album)} " in text for album in albums if simplify(album)):
+            return page["title"]
+    return None
+
+
+NAMED = re.compile(r"\b(named (after|for)|name (came|comes|was|is) |band's name|group's name|"
+                   r"took (the|their) name|(formed|founded) (in|by|when)|met (at|in|while))", re.I)
+
+
+def artist_stories(article, album, sources):
+    """Sentences about an artist that belong to this album: from paragraphs that
+    mention it, and how the band and its name came about."""
+    about = re.compile(rf"\b{re.escape(simplify(album))}\b")
+    found = []
+    for score, sentence in tell(article, sources, least=0.5):
+        if about.search(simplify(sentence)):
+            found.append((score + 2, sentence))
+        elif NAMED.search(sentence):
+            found.append((score + 1, sentence))
+        elif about.search(simplify(" ".join(sources[sentence][1][:1]))):
+            found.append((score, sentence))
+    return found
+
+
 def article_text(article):
     pages = wiki(titles=article, prop="extracts", explaintext=1).get("pages", [])
     return (pages[0].get("extract") or "") if pages else ""
@@ -1037,24 +1087,63 @@ OUTCOMES = [re.compile(kind, re.I) for kind in (
     r"cult|influence on|has influenced|considered (one|a|the)|national recording registry)\b")]
 
 
-def outcomes(article, album):
-    """What happened after an album came out, from the summary of its article."""
+def same_story(one, other):
+    """Whether two sentences say the same, more or less."""
+    one, other = ({word for word in simplify(text).split() if len(word) > 3}
+                  for text in (one, other))
+    return len(one & other) >= 0.7 * max(1, min(len(one), len(other)))
+
+
+def passage(blocks, number):
+    """A paragraph, with what follows it if it is short."""
+    chosen = [blocks[number]]
+    for block in blocks[number + 1:]:
+        if sum(map(len, chosen)) >= PASSAGE:
+            break
+        chosen.append(block)
+    size, kept = 0, []
+    for block in chosen:
+        room = LONGEST - size
+        if len(block.encode()) > room:      # stop after a whole sentence
+            cut = ""
+            for sentence in sentences(block):
+                if len((cut + sentence).encode()) + 1 > room:
+                    break
+                cut += sentence + " "
+            block = cut.strip()
+        if block:
+            kept.append(block)
+            size += len(block.encode()) + 1
+    return kept
+
+
+def paragraphs(text):
+    return [" ".join(line.split()) for line in text.split("\n") if line.strip()]
+
+
+def outcomes(article, album, sources=None):
+    """What happened after an album came out, from the summary of its article.
+    `sources`, if given, gets {sentence: (heading, [paragraphs])}."""
     summary = article_text(article).split("\n== ")[0]
-    chosen = []
+    blocks, chosen = paragraphs(summary), []
     for kind in OUTCOMES:
-        for sentence in sentences(summary):
+        for number, sentence in [(n, sentence) for n, block in enumerate(blocks)
+                                 for sentence in sentences(block)]:
             sentence = re.sub(r"^(It|The (album|record))\b(?! (was|is) (recorded|produced))",
                               lambda _: album, sentence, count=1)
             if kind.search(sentence) and 40 <= len(sentence) <= 260 and \
                     sentence[-1] in ".!?" and sentence not in chosen and \
                     not re.match(r"(he|she|they|this|these|both|its|their|his|her)\b", sentence, re.I):
                 chosen.append(sentence)
+                if sources is not None:
+                    sources[sentence] = (article, passage(blocks, number))
                 break
     return chosen
 
 
-def tell(article):
-    """[(score, sentence)] in the order of the article: what is worth reading."""
+def tell(article, sources, least=2):
+    """[(score, sentence)] in the order of the article: what is worth reading.
+    `sources` gets {sentence: (heading, [paragraphs])}."""
     found, part = [], ""
     for block in re.split(r"\n(?===+ )", article_text(article)):
         heading = re.match(r"(==+) (.*?) \1\n?", block)
@@ -1064,7 +1153,9 @@ def tell(article):
                 part = heading[2]
         if not part or DULL_PART.match(part) or heading and DULL_PART.match(heading[2]):
             continue
-        for sentence in sentences(block):
+        blocks = paragraphs(block)
+        for number, sentence in [(n, sentence) for n, text in enumerate(blocks)
+                                 for sentence in sentences(text)]:
             sentence = FILLED.sub("", sentence, count=1) if FILLED.match(sentence) else sentence
             sentence = sentence[:1].upper() + sentence[1:]
             if not 50 <= len(sentence) <= 220 or sentence[-1] not in ".!?" or \
@@ -1076,13 +1167,15 @@ def tell(article):
             score = len(words) - bool(re.match(r"the (song|track|album|band)\b", sentence, re.I))
             score += 1.5 * len({word.group().lower() for word in SURPRISING.finditer(sentence)})
             score -= 1.5 * len(DRY.findall(sentence))
-            if score >= 2:
+            if score >= least:
                 found.append((score, sentence))
+                sources.setdefault(sentence, (f"{article}: {part}", passage(blocks, number)))
     return found
 
 
 def album_stories(songs, originals):
-    """([stories] per song, [articles used]). `originals`: {song index: first artist}."""
+    """([stories] per song, [what became of the album], [articles used], sources).
+    `originals`: {song index: first artist}. No story is told twice."""
     first = songs[0]
     main = lambda name: re.split(r"\s+(?:feat\.?|ft\.?|featuring)\s+", name, flags=re.I)[0]
     band = main(first.album_artist or first.artist)
@@ -1091,32 +1184,52 @@ def album_stories(songs, originals):
         wanted[i] = ("song", studio_title(clean_title(song.title)), list(dict.fromkeys(
             filter(None, [main(song.artist), band, originals.get(i)]))))
     articles = find_articles(wanted)
-    chosen = [[] for _ in songs]
-    for i, song in enumerate(songs):
+    chosen, sources = [[] for _ in songs], {}
+    after = outcomes(articles["album"], album_title(first.album), sources) \
+        if "album" in articles else []
+    new = lambda sentence: not any(same_story(sentence, other)
+                                   for told in [after, *chosen] for other in told)
+    takes = defaultdict(list)       # an album can have several takes of a song
+    for i in range(len(songs)):
         if i in articles:
-            told = list(enumerate(tell(articles[i])))
-            best = sorted(told, key=lambda item: -item[1][0])[:STORIES]
-            chosen[i] = [sentence for _, (_, sentence) in sorted(best)]
+            takes[articles[i]].append(i)
+    for article, those in takes.items():
+        told = list(enumerate(tell(article, sources)))
+        best = []
+        for place, (_, sentence) in sorted(told, key=lambda item: -item[1][0]):
+            if len(best) < STORIES * len(those) and new(sentence) and \
+                    not any(same_story(sentence, other) for _, other in best):
+                best.append((place, sentence))
+        for n, i in enumerate(those):       # the best ones go round
+            chosen[i] = [sentence for _, sentence in sorted(best[n::len(those)])]
     if "album" in articles:
         names = [simplify(wanted[i][1]) for i in range(len(songs))]
         general = []
-        for score, sentence in tell(articles["album"]):
+        for score, sentence in tell(articles["album"], sources, least=0.5):
             quoted = [simplify(q) for q in re.findall(r'["\u201c]([^"\u201d]+)["\u201d]', sentence)]
             about = [i for i, name in enumerate(names) if name and name in quoted]
-            for i in about:
-                if len(chosen[i]) < STORIES and sentence not in chosen[i]:
+            for i in sorted(about, key=lambda i: len(chosen[i])) if score >= 1 else ():
+                if len(chosen[i]) < STORIES and new(sentence):
                     chosen[i].append(sentence)
             if not about:
                 general.append((score, sentence))
-        # the rest is about the album: spread it over the songs
         general.sort(key=lambda item: -item[0])
-        order = sorted(range(len(songs)), key=lambda i: len(chosen[i]))
-        for n, (_, sentence) in enumerate(general[:2 * len(songs)]):
-            i = order[n % len(songs)]
-            if len(chosen[i]) < 3:
-                chosen[i].append(sentence)
-    after = outcomes(articles["album"], album_title(first.album)) if "album" in articles else []
-    return chosen, after, sorted({articles[key] for key in articles})
+    else:
+        general = []
+    artist = find_artist(band, [album_title(first.album)])
+    if artist:
+        articles["artist"] = artist
+        general += sorted(artist_stories(artist, album_title(first.album), sources),
+                          key=lambda item: -item[0])
+    # the rest is about the album or the band: to the songs with the least to tell
+    for score, sentence in sorted(general, key=lambda item: item[0] < 2):
+        i = min(range(len(songs)), key=lambda i: len(chosen[i]))
+        # the less telling ones only where there is nearly nothing else
+        if len(chosen[i]) >= (FILL_UP if score >= 2 else 2):
+            break
+        if new(sentence):
+            chosen[i].append(sentence)
+    return chosen, after, sorted({articles[key] for key in articles}), sources
 
 
 def album_facts(sections):
@@ -1134,8 +1247,55 @@ def album_facts(sections):
     return " ".join(facts)
 
 
-def with_stories(text, entries):
-    """Credits text with "story<TAB>sentence" lines added to each song."""
+# What is on most records anyway
+COMMON = re.compile(r"(electric |acoustic |bass |rhythm |lead |additional |background |backing |"
+                    r"solo |drum |other )*(guitars?|bass|drums?|set|vocals?|keyboards?|"
+                    r"percussion|programming|performer|instruments?|member|electronics|"
+                    r"membranophone|synthesi[sz]ers?|piano|producer|choir vocals)$", re.I)
+ODD = {"produced by": "Produced by {0}, unlike most of the album.",
+       "recorded at": "Recorded at {0}, unlike most of the album.",
+       "written by": "Written by {0}, unlike most of the album."}
+
+
+def things_to_hear(sections, songs):
+    """For each song, a list of things to listen for, from the credits: what sets it
+    apart from the rest of the album."""
+    fields = [re.findall(r"^([a-z][^\t\n]*)\t(.*)$", section, re.M) for section in sections]
+    instruments = [{part.strip(): names for role, names in song
+                    if role not in LINE_ROLES and role not in DID and role != "recorded at"
+                    for part in role.split(",") if not COMMON.match(part.strip())}
+                   for song in fields]
+    usual = {role: Counter(names for song in fields for key, names in song if key == role)
+             for role in ODD}
+    lengths = [song.duration for song in songs]
+    out = []
+    for i, song in enumerate(fields):
+        told, credit = [], dict(song)
+        if "samples" in credit:
+            told.append(f"Can you hear the sample? {credit['samples']}.")
+        if "originally by" in credit:
+            told.append(f"A cover of {credit['originally by']}. Listen for what they changed.")
+        rare = sorted(instruments[i].items(),
+                      key=lambda item: sum(item[0] in other for other in instruments))
+        for instrument, names in rare[:2]:
+            others = sum(instrument in other for other in instruments) - 1
+            only = " No other song on the album has it." if not others and len(songs) > 3 else ""
+            told.append(f"Listen for the {instrument}: {names}.{only}")
+        for role, text in ODD.items():
+            most = usual[role].most_common(1)
+            if role in credit and most and most[0][1] * 2 > len(songs) > 3 and \
+                    credit[role] != most[0][0] and usual[role][credit[role]] <= 2:
+                told.append(text.format(credit[role]))
+        if len(songs) > 5 and lengths[i] == max(lengths) and lengths[i] > 300:
+            told.append("The longest song on the album: {}:{:02} minutes.".format(
+                *divmod(round(lengths[i]), 60)))
+        out.append([line for line in told if len(line) < 200][:3])
+    return out
+
+
+def with_stories(text, entries, whole=None):
+    """Credits text with "story<TAB>sentence" lines added to each song. The list
+    `whole` gets a line for STORIES_FILE for each: sentence, heading, paragraphs."""
     originals, songs = {}, [song for _, _, song in entries]
     sections = re.split(r"(?m)^(?=\[\d+\|)", text)
     if len(sections) != len(entries) + 1:       # MusicBrainz does not have it
@@ -1146,26 +1306,32 @@ def with_stories(text, entries):
         original = re.search(r"^originally by\t(.*?)(, \d{4})?$", section, re.M)
         if original:
             originals[i] = original[1]
-    stories, after, articles = album_stories(songs, originals)
+    stories, after, articles, sources = album_stories(songs, originals)
     facts = album_facts(sections[1:])
     if facts and len(entries) > 2:
         sections[1] += f"before\t{facts}\n"
+    for i, told in enumerate(things_to_hear(sections[1:], songs)):
+        sections[i + 1] += "".join(f"listen\t{line}\n" for line in told)
     for i, told in enumerate(stories):
         sections[i + 1] += "".join(f"story\t{sentence}\n" for sentence in told)
     if len(entries) > 2:
         sections[-1] += "".join(f"after\t{sentence}\n" for sentence in after)
+    if whole is not None:
+        for sentence in [*(one for told in stories for one in told), *after]:
+            heading, blocks = sources[sentence]
+            whole.append("\t".join([sentence, heading, *blocks]) + "\n")
     if not any(stories) and not after:
-        return "".join(sections) if text else text
+        return "".join(sections) if text else ""
     return "# stories from Wikipedia, CC BY-SA 4.0: " + " ".join(
         "https://en.wikipedia.org/wiki/" + urllib.parse.quote(title.replace(" ", "_"))
         for title in articles) + "\n" + "".join(sections)
 
 
-def album_credits(entries, known=()):
+def album_credits(entries, known=(), whole=None):
     """Credits text for songs of one album: entries are (start ms, stem, Song).
 
     One section per song, "[start|file name]", with "role<TAB>names" lines."""
-    return with_stories(musicbrainz_credits(entries, known), entries)
+    return with_stories(musicbrainz_credits(entries, known), entries, whole)
 
 
 def musicbrainz_credits(entries, known):
@@ -1242,10 +1408,14 @@ def connect(folders):
         except OSError:
             pass
     shared, artists, songs = defaultdict(dict), {}, {}
-    for _, sections in files.values():
+    for sheet, (_, sections) in files.items():
+        beside = {path.stem: path for path in sorted(sheet.parent.iterdir())
+                  if path.suffix.lower() in AUDIO}
         for text, artist, album, title in sections:
-            artists.setdefault(simplify(artist), (artist, album))
-            songs.setdefault((simplify(studio_title(title)), simplify(artist)), (title, artist))
+            file = beside.get(re.match(r"\[\d+\|(.*)\]", text)[1])
+            artists.setdefault(simplify(artist), (artist, album, file))
+            songs.setdefault((simplify(studio_title(title)), simplify(artist)),
+                             (title, artist, album, file))
             for role, names in re.findall(r"^([a-z][^\t\n]*)\t(.*)$", text, re.M):
                 if role == "recorded at":
                     keys = [("at", names)] if names.count(",") == 1 else []
@@ -1256,7 +1426,7 @@ def connect(folders):
                 else:
                     keys = [("plays", names)]
                 for key in keys:        # one album of each other artist is enough
-                    shared[key].setdefault(simplify(artist), (artist, album))
+                    shared[key].setdefault(simplify(artist), (artist, album, file))
 
     added = 0
     for sheet, (top, sections) in files.items():
@@ -1272,12 +1442,12 @@ def connect(folders):
                     if found and simplify(found[1]) != here:
                         links.append((0, names, f"You have \"{found[0]}\" by {found[1]}, which "
                                       + ("this song samples." if role == "samples" else
-                                         "samples this song.")))
+                                         "samples this song."), (found[1], *found[2:])))
                 elif role == "originally by":
                     by = simplify(re.sub(r", \d{4}$", "", names))
                     if by in artists and by != here:
                         links.append((0, names, "You also have music by {0}: \"{1}\".".format(
-                            *artists[by])))
+                            *artists[by]), artists[by]))
                 elif role == "recorded at" or role in DID or (
                         role not in LINE_ROLES and role != "member"):
                     for name in ([names] if role == "recorded at" else
@@ -1295,13 +1465,18 @@ def connect(folders):
                             "at": f"{where} {'was' if len(places) == 1 else 'were'} "
                                   f"recorded at {name.split(',')[0]} too.",
                             "plays": f"{name} also plays on {where}."}.get(
-                                key[0], f"{name} also {DID.get(key[0])} {where}.")))
+                                key[0], f"{name} also {DID.get(key[0])} {where}."), others[0]))
             # the least used first, so that the songs of an album differ
             links.sort(key=lambda link: (link[0], used[link[1]]))
             chosen = [link for link in links if used[link[1]] < 2][:2]
             for link in chosen:
                 used[link[1]] += 1
-            lines = "".join("link\t" + re.sub(r"\.\.$", ".", link[2]) + "\n" for link in chosen)
+            lines = ""
+            for _, _, words, (who, other, file) in chosen:
+                # the plugin takes the cover from that song, and can play the album
+                place = [Path(os.path.relpath(file, sheet.parent)).as_posix(), other, who] \
+                    if file else []
+                lines += "\t".join(["link", re.sub(r"\.\.$", ".", words), *place]) + "\n"
             added += len(chosen)
             # after the first story, before what happened to the album
             at = re.search(r"^story\t.*\n", text, re.M)
@@ -1350,10 +1525,15 @@ def credits(args):
                 else:
                     albums[simplify(album_title(song.album))].append(
                         (0, song.path.stem, song))
-            text = "".join(album_credits(entries, known)
+            whole = []
+            text = "".join(album_credits(entries, known, whole)
                            for entries in albums.values())
             result = "found" if text else "not found"
             if text and not args.dry_run:
+                if whole:
+                    save_text(folder / STORIES_FILE, "".join(whole))
+                else:
+                    (folder / STORIES_FILE).unlink(missing_ok=True)
                 save_text(folder / CREDITS_FILE, text)
         except (LookupFailed, OSError) as error:
             result = f"failed: {error}"
@@ -1394,6 +1574,9 @@ def copy(args):
     for sheet in source.rglob(CREDITS_FILE):
         other = target / sheet.relative_to(source)
         if other.parent.is_dir() and not other.exists():
+            stories = sheet.with_name(STORIES_FILE)
+            if stories.exists():
+                save_text(other.with_name(STORIES_FILE), stories.read_text("utf-8"))
             save_text(other, sheet.read_text("utf-8"))
             counts["credits"] += 1
     if counts["credits"]:
@@ -1403,6 +1586,170 @@ def copy(args):
     if counts["elsewhere"] and not counts["copied"] + counts["there"]:
         print("Both folders must have the same layout, e.g. Artist/Album/Song.")
     return 0
+
+
+# --- lyrics that run early or late -------------------------------------------
+
+NO_LISTENER = """This needs faster-whisper, a speech recogniser that runs on your own computer:
+  python3 -m venv ~/rblyrics-sync
+  ~/rblyrics-sync/bin/pip install faster-whisper
+  ~/rblyrics-sync/bin/python cli/rblyrics sync FOLDER
+The first time it downloads a speech model of about 500 MB."""
+SYNCED = "[re:synced]"          # sync has listened to this one
+OFFSET = re.compile(r"^\[offset:\s*([+-]?\d+)\s*\]\n?", re.M | re.I)
+STRETCH = 28                    # seconds to listen to at a time
+HEARD_EARLY = 0.2               # the recogniser hears words begin this much too soon
+WORTH_MOVING = 0.4              # smaller differences may be the recogniser's
+
+
+def lyric_words(text):
+    """[(seconds or None, word)]: the first word of each line has the time.
+
+    The plugin follows the lines, and times within a line are often guesswork."""
+    lines = []
+    for line in text.splitlines():
+        lead = re.match(r"\s*((?:\[\d+:\d+(?:[.:]\d+)?\]\s*)+)(.*)", line)
+        tokens = simplify(WORD_TAG.sub("", lead[2])).split() if lead else []
+        if tokens:
+            lines += [(seconds_of(tag[0]), tokens) for tag in TIME_TAG.finditer(lead[1])]
+    lines.sort(key=lambda line: line[0])
+    return [(at if i == 0 else None, token) for at, tokens in lines
+            for i, token in enumerate(tokens)]
+
+
+def stretches(lyrics, length):
+    """Where to listen: from the first words, halfway and near the end, then in
+    between for songs that are still not clear."""
+    times = [at for at, _ in lyrics if at is not None]
+    if not times:
+        return []
+    first, last = times[0], max(times[0], times[-1] - STRETCH / 2)
+    starts = []
+    for part in (0, 0.5, 1, 0.25, 0.75):
+        at = max(0.0, min(first + (last - first) * part - 5, length - STRETCH))
+        if all(abs(at - other) >= STRETCH * 0.8 for other in starts):
+            starts.append(at)
+    return starts
+
+
+def differences(lyrics, heard, start):
+    """How much later each word is heard than the lyrics say, for one stretch."""
+    near, last = [], 0.0
+    for at, token in lyrics:
+        last = at if at is not None else last
+        if start - 6 <= last <= start + STRETCH + 6:
+            near.append((at, token))
+    found = []
+    matcher = difflib.SequenceMatcher(None, [token for _, token in near],
+                                      [token for _, token in heard], autojunk=False)
+    for a, b, size in matcher.get_matching_blocks():
+        if size >= 3:       # a word or two can match by chance
+            found += [heard[b + i][0] - near[a + i][0] for i in range(size)
+                      if near[a + i][0] is not None]
+    return found
+
+
+def judge(parts):
+    """Seconds the lyrics must move, from the differences in each stretch, or
+    None if it is not clear: too few lines, or the stretches disagree."""
+    parts = [part for part in parts if len(part) >= 2]
+    everything = [d for part in parts for d in part]
+    if len(everything) < 4:
+        return None
+    middle = statistics.median(everything)
+    spread = statistics.median(abs(d - middle) for d in everything)
+    if spread > (0.25 if len(everything) >= 6 else 0.12) or \
+            any(abs(statistics.median(part) - middle) > 0.4 for part in parts):
+        return None
+    return float(middle) + HEARD_EARLY
+
+
+def measure(model, path, lyrics, length):
+    """Seconds the lyrics of a song must move, or None if it is not clear."""
+    parts, later = [], None
+    for number, start in enumerate(stretches(lyrics, length), 1):
+        parts.append(differences(lyrics, listen(model, path, start), start))
+        if number >= 3:
+            later = judge(parts)
+            if later is not None:
+                return later
+    return judge(parts)
+
+
+def listen(model, path, start):
+    """[(seconds, word)] as sung in one stretch of a song."""
+    audio = subprocess.run(
+        ["ffmpeg", "-v", "error", "-ss", f"{start:.3f}", "-t", str(STRETCH), "-i", str(path),
+         "-vn", "-ac", "1", "-ar", "16000", "-f", "s16le", "-"],
+        capture_output=True, stdin=subprocess.DEVNULL)
+    if audio.returncode != 0 or not audio.stdout:
+        raise ValueError("could not be played")
+    import numpy
+    samples = numpy.frombuffer(audio.stdout, numpy.int16).astype(numpy.float32) / 32768
+    segments, _ = model.transcribe(samples, word_timestamps=True, beam_size=1,
+                                   condition_on_previous_text=False)
+    return [(start + word.start, token) for segment in segments for word in segment.words or ()
+            for token in simplify(word.word).split()]
+
+
+def with_offset(text, later):
+    """Lyrics moved by this many seconds, with the tag that players understand.
+    There, a positive offset means that lines show earlier."""
+    old = OFFSET.search(text)
+    offset = (int(old[1]) if old else 0) - round(later * 1000)
+    return (f"[offset:{offset}]\n" if offset else "") + OFFSET.sub("", text)
+
+
+def sync(args):
+    """Listen to the songs, and move lyrics that run early or late."""
+    try:
+        import faster_whisper
+    except ImportError:
+        sys.exit(NO_LISTENER)
+    todo = []
+    for path in find_songs(args.paths, args.exclude):
+        lyrics = read_lyrics(path)
+        # timed by the listener: that is as good as it gets
+        if lyrics and lyrics.kind == "timed" and path.with_suffix(".lrc").exists() and \
+                not lyrics.text.startswith((TAPPED, SHARED)) and \
+                (args.force or SYNCED not in lyrics.text):
+            todo.append(path)
+    print(f"{len(todo)} songs with timed lyrics to listen to")
+    if not todo:
+        return 0
+    model = faster_whisper.WhisperModel(args.model, device=args.device, compute_type="int8",
+                                        cpu_threads=args.threads)
+    counts, began = Counter(), time.monotonic()
+    for number, path in enumerate(todo, 1):
+        try:
+            text = read_lyrics(path).text
+            song = read_song(path)
+            lyrics = lyric_words(text)
+            old = OFFSET.search(text)
+            early = int(old[1]) / 1000 if old else 0
+            lyrics = [(at - early if at is not None else None, token) for at, token in lyrics]
+            later = measure(model, path, lyrics, song.duration)
+            if later is None:
+                result = "unclear"
+            elif abs(later) < WORTH_MOVING:
+                result = "fine"
+            else:
+                result = "moved"
+            note = "" if later is None else f"{later:+.2f} s"
+            if result != "unclear" and not args.dry_run:
+                if result == "moved":
+                    text = with_offset(text, later)
+                if SYNCED not in text:
+                    text = SYNCED + "\n" + text
+                save_text(path.with_suffix(".lrc"), text)
+        except (ValueError, OSError) as error:
+            result, note = "failed", str(error)
+        counts[result] += 1
+        left = (time.monotonic() - began) / number * (len(todo) - number)
+        print(f"  [{number}/{len(todo)}, {duration(left)} left]  {result:<8} {note:<8} "
+              f"{path.parent.name}/{path.name}", flush=True)
+    print(", ".join(f"{n} {what}" for what, n in counts.items()))
+    return 1 if counts["failed"] else 0
 
 
 # --- giving back -----------------------------------------------------------
@@ -1698,6 +2045,19 @@ def main():
                    help="skip folders with this name")
     p.set_defaults(run=share)
 
+    p = commands.add_parser(
+        "sync", help="listen to the songs, and move lyrics that run early or late")
+    p.add_argument("paths", nargs="+", type=Path)
+    p.add_argument("--dry-run", action="store_true", help="listen, write nothing")
+    p.add_argument("--force", action="store_true", help="listen again to songs done before")
+    p.add_argument("--model", default="small.en", help="speech model: small.en, "
+                   "base.en (faster, less sure), or small for other languages")
+    p.add_argument("--device", default="cpu", choices=("cpu", "cuda", "auto"))
+    p.add_argument("--threads", type=int, default=0, help="processor threads to use")
+    p.add_argument("--exclude", action="append", default=[], metavar="FOLDER",
+                   help="skip folders with this name")
+    p.set_defaults(run=sync)
+
     p = commands.add_parser("status", help="show lyrics coverage per album")
     p.add_argument("paths", nargs="+", type=Path)
     p.add_argument("--exclude", action="append", default=[], metavar="FOLDER",
@@ -1726,7 +2086,7 @@ def main():
     for path in folders:
         if not path.exists():
             parser.error(f"{path} does not exist")
-    if args.command in ("fetch", "credits", "share") and not shutil.which("ffprobe"):
+    if args.command in ("fetch", "credits", "share", "sync") and not shutil.which("ffprobe"):
         parser.error(NO_FFPROBE)
     sys.exit(args.run(args))
 
