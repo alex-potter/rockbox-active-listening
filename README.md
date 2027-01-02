@@ -18,8 +18,9 @@ and who is playing, right on your Rockbox player. No phone, no internet.
   credits. Songs without lyrics get them too. Want to know more? Press Play twice
   (Select on players with a middle button) to read the whole passage.
 - **Something to listen for.** "Listen for the accordion: Krist Novoselic. No other song
-  on the album has it." Cues from the credits, also on the title card. Press Play
-  twice to read what that instrument is.
+  on the album has it." Cues from the credits, in the breaks or on the title card.
+  A song without breaks shows them below its first lines. Press Play twice to read what
+  that instrument is.
 - **Nothing twice.** A story or credit that you have seen does not come back in the next
   song. When all is told, you see the cover.
 - **It knows your library.** "Steve Albini also recorded *Yanqui U.X.O.*", or "You have

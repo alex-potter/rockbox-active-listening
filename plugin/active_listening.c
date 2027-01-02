@@ -63,6 +63,7 @@
 #define VOLUME_TICKS (4*HZ)
 #define NOTE_MS      3500    /* how long each credit shows */
 #define NEXT_MS      7000    /* each album to go on with */
+#define CUE_TICKS    (8*HZ)     /* something to listen for, below the lyrics */
 #define LISTEN_CARD_MS 10000 /* the title card of a song without lyrics */
 #define BREAK_IN_MS  600     /* the credits fill the screen this long into */
 #define BREAK_OUT_MS 2000    /* a break, and make way before the singing */
@@ -264,6 +265,9 @@ static bool finished;           /* playback ran out while we were watching */
 static long finished_since;     /* tick */
 static int  next_at = -1;       /* album chosen with the wheel after that, or -1 */
 static long card_until;         /* tick; 0 = no title card */
+static int  cue = -1;           /* line to show below the lyrics, or -1 */
+static long cue_left;           /* ticks that it still has to be shown */
+static int  cue_h;              /* its height while it is on the screen, or 0 */
 static bool browsing;
 static int  browse_line;
 static long browse_until;
@@ -1673,6 +1677,53 @@ static int walk_notes(long from, long until, long at,
     return -1;
 }
 
+/* Whether one of the breaks has time for line `want`, other than the break
+ * after the last line: that is too late for something to listen for */
+static bool told_in_breaks(int want)
+{
+    struct shown shown = { 0, 0 };
+    int i;
+    for (i = 0; kind == LYR_SYNCED && i < nlines - 1; i++)
+    {
+        long from, until, at, start, end;
+        struct shown before = shown;
+        if (!break_window(i, &from, &until))
+            continue;
+        for (at = from; at < until; at = end)
+        {
+            int note;
+            shown = before;
+            note = walk_notes(from, until, at, &shown, &start, &end);
+            if (note == want)
+                return true;
+            if (note < 0 || end <= at)
+                break;
+        }
+    }
+    return false;
+}
+
+/* Many songs have no break that is long enough, or only at the end. Then what
+ * there is to listen for comes below the first lines. */
+static void choose_cue(void)
+{
+    int i;
+    cue = -1;
+    cue_left = 0;
+    if (cfg_show != BREAKS_ALL || kind < LYR_PLAIN)
+        return;
+    for (i = 0; i < credits.nlines; i++)
+        if (!rb->strcmp(credit_role(i), "listen") &&
+            /* an instrument is worth it in each song that has it */
+            (!credits.line[i].old || !rb->strncmp(credit_names(i), "Listen for ", 11)))
+            break;
+    if (i == credits.nlines || told_in_breaks(i))
+        return;
+    cue = i;
+    cue_left = CUE_TICKS;
+    credits.line[i].old = true;     /* not in the last break as well */
+}
+
 /* The credit or story to show now, SHOW_COVER for a song without any, or
  * SHOW_LYRICS */
 static int break_credit(int current, long pos, int *strength)
@@ -1872,7 +1923,7 @@ static int line_strength(int i, int current)
 /* Rows fade out towards the top and bottom instead of being cut off */
 static int edge_fade(int strength, int y, int h)
 {
-    int visible = MIN(y + h, VIEW_H - y);
+    int visible = MIN(y + h, (VIEW_H - cue_h) - y);
     return strength * MAX(0, MIN(visible, h * 3 / 2)) / (h * 3 / 2);
 }
 
@@ -1926,7 +1977,7 @@ static void draw_lyrics(int current, long pos)
     vp.x = MARGIN;
     vp.y = VIEW_Y;
     vp.width = LCD_WIDTH - MARGIN;
-    vp.height = VIEW_H;
+    vp.height = (VIEW_H - cue_h);
     vp.font = font_active;
     vp.drawmode = DRMODE_FG;
     vp.flags = 0;
@@ -1939,7 +1990,7 @@ static void draw_lyrics(int current, long pos)
 
         if (y + l->h <= 0)
             continue;
-        if (y >= VIEW_H)
+        if (y >= (VIEW_H - cue_h))
             break;
         strength = line_strength(i, current);
         if (l->nrows == 0)
@@ -1959,6 +2010,32 @@ static void draw_lyrics(int current, long pos)
     }
     rb->lcd_set_viewport(NULL);
     rb->lcd_set_drawmode(DRMODE_FG);
+}
+
+/* Something to listen for, in the room that the lyrics leave for it */
+#define CUE_ROWS (LCD_HEIGHT >= 200 ? 2 : 1)
+static void measure_cue(void)
+{
+    const char *p = credit_names(cue);
+    int rows = 0;
+    while (*p && rows < CUE_ROWS)
+    {
+        for (p += fit_text(p, TEXT_W, font_small); *p == ' '; p++);
+        rows++;
+    }
+    cue_h = (rows + 1) * rb->font_get(font_small)->height + 8;
+}
+
+static void draw_cue(void)
+{
+    int y = VIEW_Y + VIEW_H - cue_h;
+    rb->lcd_set_foreground(ink(56, y));
+    rb->lcd_fillrect(MARGIN, y, TEXT_W, 1);
+    y += 4;
+    draw_clipped(MARGIN, y, TEXT_W, story_heading(cue), font_small,
+                 blend(col_accent, 230, y));
+    y += rb->font_get(font_small)->height;
+    draw_wrapped(MARGIN, y, TEXT_W, CUE_ROWS, credit_names(cue), font_small, ink(240, y));
 }
 
 /* Cover and details: on track changes, for songs without lyrics and at the
@@ -2486,6 +2563,7 @@ static void new_track(struct mp3entry *id3, bool show_card)
         rb->snprintf(credits.year, sizeof(credits.year), "%d", id3->year);
 
     start_card(show_card);
+    choose_cue();
 }
 
 static void seek(long ms)
@@ -3381,7 +3459,10 @@ static int run(void)
                     int before = credits.part;
                     load_credits(track.elapsed);
                     if (credits.part != before)
+                    {
                         start_card(!browsing && seek_to < 0);
+                        choose_cue();
+                    }
                     redraw = true;
                 }
             }
@@ -3423,6 +3504,16 @@ static int run(void)
         moving = !finished && !card && !show_credits && !show_queue && !reading &&
                  update_scroll(current, pos, ticks);
 
+        cue_h = 0;
+        if (cue >= 0 && cue_left > 0 && credit == SHOW_LYRICS && !card && !finished &&
+            !show_credits && !show_queue && !reading && !browsing && !tapping &&
+            seek_to < 0)
+        {
+            measure_cue();
+            if (playing && !track.paused)
+                cue_left -= ticks;
+            mark_seen(cue);
+        }
         if (credit >= 0 && strength == 256)     /* not when skipping past it */
             mark_seen(credit);
         next = -1;
@@ -3430,6 +3521,11 @@ static int run(void)
         if (!reading && can_open(finished ? after : credit))
         {
             open_note = finished ? after : credit;
+            open_until = now + GRACE_TICKS;
+        }
+        if (cue_h && can_open(cue))
+        {
+            open_note = cue;
             open_until = now + GRACE_TICKS;
         }
         if (next >= 0)          /* here the button starts the album */
@@ -3448,7 +3544,7 @@ static int run(void)
             state = state * 31 + after * 8 + (after >= 0 ? note_part / 32 : 0) +
                     (next + 1) * 1024;
         state = state * 31 + (tapping ? tap_line + 1 : 0);
-        state = state * 31 + show_credits + reading * 2;
+        state = state * 31 + show_credits + reading * 2 + cue_h * 4;
         state = state * 31 + (show_queue ? queue_current() * 512 + queue_at + 1 : 0);
         if (state != last_state || moving || redraw)
         {
@@ -3485,6 +3581,8 @@ static int run(void)
                 else
                 {
                     draw_lyrics(current, pos);
+                    if (cue_h)
+                        draw_cue();
                     draw_header(pos);
                     if (tapping)
                         draw_tap_help();
